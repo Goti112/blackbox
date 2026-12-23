@@ -15,7 +15,7 @@ pub fn mono_ns() -> u64 {
 }
 
 fn local(ms: i64) -> libc::tm {
-    let s: libc::time_t = ms.div_euclid(1000) as _;
+    let s = ms.div_euclid(1000) as _;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&s, &mut tm) };
     tm

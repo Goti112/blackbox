@@ -45,6 +45,7 @@ struct Recorder {
 }
 
 pub fn run(cfg: Config) -> Result<(), String> {
+    let began = now_ms(); // antes que cualquier hilo que pueda generar eventos
     unsafe {
         let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGTERM, h);
@@ -88,7 +89,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         eprintln!("  autoría de cambios: {}  ·  {} directorios vigilados", on(r.fsw.has_author()), r.fsw.count());
         eprintln!("  journal: {}  ·  kernel: {}", on(journal), on(kmsg));
     }
-    let start = Event { t: now_ms(), pid: r.me, k: Kind::Start {
+    let start = Event { t: began, pid: r.me, k: Kind::Start {
         version: env!("CARGO_PKG_VERSION").into(),
         host: read1("/proc/sys/kernel/hostname"),
         kernel: read1("/proc/sys/kernel/osrelease"),

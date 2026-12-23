@@ -3,6 +3,7 @@ mod analyze;
 mod cli;
 mod ebpf;
 mod fswatch;
+mod install;
 mod logs;
 mod model;
 mod procfs;

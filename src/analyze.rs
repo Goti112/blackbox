@@ -73,7 +73,16 @@ fn is_interp(a: &str) -> bool {
 
 /// Nombre que reconocería una persona: `backup.sh`, no `bash`.
 pub fn label(p: &Proc) -> String {
+    // systemd no llegó a ejecutar el programa: el proceso aún es su lanzador.
+    if p.cmd.contains("systemd-executor") && p.unit.ends_with(".service") {
+        return unit_stem(&p.unit).to_string();
+    }
     let a: Vec<&str> = p.cmd.split(' ').filter(|x| !x.is_empty()).collect();
+    if a.first().is_some_and(|x| base(x) == "sudo") {
+        if let Some(x) = a[1..].iter().find(|x| !x.starts_with('-') && !x.contains('=')) {
+            return base(x).to_string();
+        }
+    }
     if a.first().is_some_and(|x| is_interp(x)) {
         if a.get(1).is_some_and(|x| *x == "-c") {
             // sh -c 'orden larga': la primera palabra que diga algo.
@@ -211,7 +220,7 @@ impl<'a> Ctx<'a> {
         chain.extend(self.w.ancestors(first.p.ppid, t));
         let mut best = first;
         for l in &chain[1..] {
-            let login_shell = SHELLS.contains(&l.p.comm.trim_start_matches('-')) && l.p.cmd.split(' ').count() == 1;
+            let login_shell = SHELLS.contains(&l.p.comm.trim_start_matches('-')) && !l.p.cmd.split(' ').skip(1).any(|a| a == "-c" || !a.starts_with('-'));
             if BOUNDARY.contains(&l.p.comm.as_str()) || login_shell || l.p.comm == "blackbox" {
                 break;
             }
@@ -245,7 +254,7 @@ impl<'a> Ctx<'a> {
         let own = |path: &str| l.p.cmd.split(' ').any(|a| a == path) || (base(path) == lab && !SHELLS.contains(&lab.as_str()));
         let ev = self.events(l.p.start - 7 * DAY, l.p.start + 1000).iter().rev().find(|e| match &e.k {
             Kind::File { path, op, diff, .. } => *op != FileOp::Delete && (own(path)
-                || ((path.contains("cron") || path.ends_with(".timer") || path.ends_with(".service")) && (mentions(diff, &lab) || mentions(diff, stem(&lab)) || (!l.p.unit.is_empty() && stem(path) == unit_stem(&l.p.unit))))),
+                || ((path.contains("cron") || path.ends_with(".timer") || path.ends_with(".service")) && (mentions(diff, &lab) || (!l.p.unit.is_empty() && stem(path) == unit_stem(&l.p.unit))))),
             _ => false,
         });
         if let Some(e) = ev {
@@ -515,7 +524,13 @@ impl<'a> Ctx<'a> {
         }
         let ev = self.events(t - 95_000, t + 200).iter().rev().filter(|e| e.pid == l.p.pid || (fam.contains(&e.pid) && self.w.get(l.p.ppid, t).is_some_and(|p| p.p.pid == e.pid)))
             .find(|e| matches!(&e.k, Kind::Signal { sig, kernel: false, from, .. } if !fam.contains(from) && (*sig == l.sig || (l.sig == 0 && matches!(sig, 1 | 2 | 15) && (l.code == 128 + sig || l.code == 0 || t - e.t < 10_000)))));
-        let Some(e) = ev else { return };
+        let Some(mut e) = ev else { return };
+        // sudo y compañía reenvían la señal que reciben: seguirla hasta quien la originó.
+        for _ in 0..3 {
+            let Kind::Signal { sig: s0, from: f0, .. } = &e.k else { return };
+            let relay = self.events(e.t - 1000, e.t).iter().rev().find(|x| x.pid == *f0 && matches!(&x.k, Kind::Signal { sig, from, kernel: false, .. } if sig == s0 && *from != l.p.pid && from != f0));
+            match relay { Some(x) if *f0 > 1 => e = x, _ => break }
+        }
         let Kind::Signal { sig, from, from_comm, .. } = &e.k else { return };
         let sn = sig_name(*sig);
         let mut steps = vec![Step { t: e.t, text: tr!("{from_comm} (pid {from}) envía {sn} a {name}", "{from_comm} (pid {from}) sends {sn} to {name}") }];
@@ -548,7 +563,7 @@ impl<'a> Ctx<'a> {
                     self.origin(j, &mut steps);
                 }
                 let culprit = if j.p.pid == o.p.pid { cmd.clone() } else { label(&j.p) };
-                out.push(Finding { cause: "killed", score: 0.95, title: tr!("no se cayó: lo paró {u} con «{cmd}»", "it did not crash: {u} stopped it with “{cmd}”"), culprit, steps });
+                out.push(Finding { cause: "killed", score: 0.95, title: tr!("lo paró {u} con «{cmd}»", "{u} stopped it with “{cmd}”"), culprit, steps });
                 return;
             }
         }
@@ -637,6 +652,43 @@ impl<'a> Ctx<'a> {
             out.push(Finding { cause: "cert_expired", score: 0.9, title: tr!("certificado TLS caducado", "expired TLS certificate"), culprit: String::new(), steps: vec![self.log_step(e)] });
         }
 
+        // systemd no pudo ejecutar el programa
+        for e in logs.iter().rev() {
+            let Kind::Log { msg, .. } = &e.k else { continue };
+            let path = msg.split_once("Unable to locate executable '").and_then(|x| x.1.split_once('\'')).map(|x| x.0)
+                .or_else(|| msg.split_once("Failed at step EXEC spawning ").and_then(|x| x.1.split_once(": ")).map(|x| x.0));
+            let Some(path) = path else { continue };
+            let denied = msg.contains("Permission denied");
+            let mut steps = vec![self.log_step(e)];
+            let c = if denied { self.attr_change(path, e.t) } else {
+                self.events(e.t - 7 * DAY, e.t).iter().rev().find(|c| matches!(&c.k, Kind::File { path: p, op: FileOp::Delete, .. } if p == path))
+            };
+            if let Some(c) = c {
+                steps.push(Step { t: c.t, text: file_text(c) });
+            }
+            out.push(Finding { cause: if denied { "permissions" } else { "file_missing" }, score: 0.97,
+                title: if denied { tr!("systemd no puede ejecutar {path}: permiso denegado", "systemd cannot execute {path}: permission denied") } else { tr!("no existe el programa {path}", "the program {path} does not exist") },
+                culprit: path.to_string(), steps });
+            break;
+        }
+        // Lo último que no pudo abrir; si no dice nada útil, el programa que ese
+        // servicio ejecutaba antes, si alguien lo ha tocado.
+        let tried = l.last_open.clone().filter(|(p, _)| !p.contains(".so") && !p.contains("/systemd/")).or_else(|| {
+            let old = self.w.lives.iter().rev().find(|x| x.p.start < l.p.start && x.p.unit == l.p.unit && !x.p.unit.is_empty() && !x.p.cmd.contains("systemd-executor"))?;
+            let path = old.p.cmd.split(' ').next()?.to_string();
+            self.attr_change(&path, t).map(|_| (path, 13))
+        });
+        if let (126 | 127 | 203, Some((path, no)), true) = (l.code, &tried, out.iter().all(|f| f.score < 0.96)) {
+            let missing = *no == 2;
+            let ch = if missing { self.events(t - 7 * DAY, t).iter().rev().find(|c| matches!(&c.k, Kind::File { path: p, op: FileOp::Delete, .. } if p == path)) } else { self.attr_change(path, t) };
+            let mut steps = vec![Step { t, text: if missing { tr!("se intenta ejecutar {path} y no existe", "{path} cannot be executed: it does not exist") } else { tr!("se intenta ejecutar {path} sin permiso", "{path} cannot be executed: permission denied") } }];
+            if let Some(c) = ch {
+                steps.push(Step { t: c.t, text: file_text(c) });
+            }
+            out.push(Finding { cause: if missing { "file_missing" } else { "permissions" }, score: if l.code == 203 || ch.is_some() { 0.95 } else { 0.8 },
+                title: if missing { tr!("no existe el programa {path}", "the program {path} does not exist") } else { tr!("no hay permiso para ejecutar {path}", "no permission to execute {path}") }, culprit: path.clone(), steps });
+        }
+
         // Permiso denegado
         if let Some(e) = find(&|n, _| n == 13) {
             let Kind::Err { arg, call, .. } = &e.k else { return };
@@ -693,7 +745,7 @@ impl<'a> Ctx<'a> {
                     Some(r) => {
                         steps.push(Step { t: end, text: self.end_text(d) });
                         steps.extend(r.steps);
-                        out.push(Finding { cause: "dependency_down", score, title: tr!("{name} depende de {dn}, que cayó antes: {}", "{name} depends on {dn}, which went down first: {}", r.title), culprit: format!("{dn} [{}] {}", r.cause, r.culprit).trim().to_string(), steps });
+                        out.push(Finding { cause: "dependency_down", score, title: tr!("{name} depende de {dn}, que dejó de funcionar antes ({})", "{name} depends on {dn}, which went down first ({})", r.title), culprit: format!("{dn} [{}] {}", r.cause, r.culprit).trim().to_string(), steps });
                     }
                     None => out.push(Finding { cause: "dependency_down", score, title: tr!("{name} depende de {dn}, que ya no estaba en el puerto {port}", "{name} depends on {dn}, which was gone from port {port}"), culprit: dn, steps }),
                 }
@@ -788,7 +840,8 @@ impl<'a> Ctx<'a> {
         let Some((score, e)) = best.filter(|b| b.0 >= 0.3) else { return };
         let Kind::File { path, op, diff, .. } = &e.k else { return };
         let mut steps = vec![];
-        if let Some(x) = logs.iter().rev().find(|x| matches!(&x.k, Kind::Log { msg, .. } if msg.contains(base(path)))).or_else(|| logs.last()) {
+        // El primer mensaje que lo nombra suele ser el concreto; los siguientes, el resumen.
+        if let Some(x) = logs.iter().find(|x| x.t > e.t - 500 && matches!(&x.k, Kind::Log { msg, .. } if msg.contains(base(path)))).or_else(|| logs.last()) {
             steps.push(self.log_step(x));
         }
         steps.push(Step { t: e.t, text: file_text(e) });
@@ -878,16 +931,25 @@ impl<'a> Ctx<'a> {
                 }
             }
             None => v.retain(|l| {
-                let up = l.end.unwrap() - l.p.start;
-                let daemon = l.p.unit.ends_with(".service") || l.p.unit.starts_with("docker:") || up > 30_000 || self.listened(l);
+                // De un servicio cuenta el proceso principal; de cron, el trabajo entero.
+                let parent = self.w.get(l.p.ppid, l.p.start);
+                let by_cron = parent.is_some_and(|p| matches!(p.p.comm.as_str(), "cron" | "crond"));
+                let top = by_cron || l.p.ppid <= 1 || parent.is_none_or(|p| p.p.unit != l.p.unit);
+                let daemon = (top && (l.p.unit.ends_with(".service") || l.p.unit.starts_with("docker:"))) || by_cron || self.listened(l);
                 let shell = SHELLS.contains(&l.p.comm.trim_start_matches('-')) && label(&l.p) == l.p.comm;
-                (l.failed() && daemon && !shell && l.sig != 2 && l.sig != 13) || matches!(l.sig, 4 | 6 | 7 | 8 | 11) || self.oomed(l)
+                (l.failed() && daemon && !shell && !(l.p.comm.starts_with("sshd") && l.p.ppid > 1) && l.sig != 2 && l.sig != 13) || matches!(l.sig, 4 | 6 | 7 | 8 | 11) || self.oomed(l)
             }),
         }
         v.sort_by_key(|l| l.end);
         let mut out: Vec<&Life> = vec![];
+        // ¿Funcionó bien entre un fallo y otro? Entonces son dos averías.
+        let healthy_between = |a: &Life, b: &Life| self.w.lives.iter().any(|x| {
+            let up = x.end.unwrap_or(i64::MAX).min(b.end.unwrap()) - x.p.start;
+            !x.replaced && x.p.start >= a.end.unwrap() && x.p.start <= b.p.start && label(&x.p) == label(&b.p) && x.p.unit == b.p.unit
+                && up >= 3000 && (x.p.pid != b.p.pid || up > 20_000) && (!x.failed() || self.orderly(x) || up > 20_000)
+        });
         for l in v {
-            let same = out.iter().rev().take(20).position(|o| label(&o.p) == label(&l.p) && o.p.unit == l.p.unit && l.end.unwrap() - o.end.unwrap() < 5 * MIN);
+            let same = out.iter().rev().take(20).position(|o| ((o.code, o.sig) == (l.code, l.sig) || !o.failed() || self.orderly(o)) && label(&o.p) == label(&l.p) && o.p.unit == l.p.unit && l.end.unwrap() - o.end.unwrap() < 5 * MIN && !healthy_between(o, l));
             match same.map(|i| out.len() - 1 - i) {
                 // Un reinicio ordenado seguido de un arranque fallido: lo interesante es el fallo.
                 Some(i) if l.failed() && (!out[i].failed() || self.orderly(out[i])) => out[i] = l,
@@ -1007,6 +1069,7 @@ impl<'a> Ctx<'a> {
         if c == Confidence::High {
             f.retain(|x| x.score >= 0.8);
         }
+        f.retain(|x| x.culprit.is_empty() || x.culprit != best.culprit);
         rep.confidence = Some(c);
         rep.best = Some(best);
         f.truncate(3);
@@ -1053,12 +1116,12 @@ impl<'a> Ctx<'a> {
         let mut prev: Option<(&str, i64)> = None;
         for (i, e) in self.d.events.iter().enumerate() {
             let Kind::Start { boot, .. } = &e.k else { continue };
-            if let Some((pb, _)) = prev.filter(|(pb, _)| pb != boot) {
-                let _ = pb;
+            // Cada arranque se explica solo con lo ocurrido desde el anterior.
+            if let Some((_, since)) = prev.filter(|(pb, _)| pb != boot) {
                 let before = &self.d.events[..i];
                 let last = before.last().map_or(e.t, |x| x.t).max(self.d.series.get("tick").and_then(|s| s[..s.partition_point(|p| p.0 < e.t - 500)].last().map(|p| p.0)).unwrap_or(0));
                 if last >= a && last <= b || e.t >= a && e.t <= b {
-                    out.push(self.reboot(before, last, e.t));
+                    out.push(self.reboot(before, since, last, e.t));
                 }
             }
             prev = Some((boot, e.t));
@@ -1066,9 +1129,9 @@ impl<'a> Ctx<'a> {
         out
     }
 
-    fn reboot(&self, before: &[Event], last: i64, up: i64) -> Report {
-        let clean = before.iter().rev().take(200).any(|e| matches!(e.k, Kind::Stop) && last - e.t < 10_000);
-        let order = self.w.lives.iter().filter(|l| l.p.start > last - 3 * MIN && l.p.start <= last + 1000).filter(|l| matches!(l.p.comm.as_str(), "reboot" | "shutdown" | "poweroff" | "halt") || (l.p.comm == "systemctl" && ["reboot", "poweroff", "halt", "kexec"].iter().any(|v| mentions(&l.p.cmd, v)))).last();
+    fn reboot(&self, before: &[Event], since: i64, last: i64, up: i64) -> Report {
+        let clean = before.iter().rev().take(200).any(|e| matches!(e.k, Kind::Stop) && e.t > since && last - e.t < 10_000);
+        let order = self.w.lives.iter().filter(|l| l.p.start > since.max(last - 3 * MIN) && l.p.start <= last + 1000).filter(|l| matches!(l.p.comm.as_str(), "reboot" | "shutdown" | "poweroff" | "halt") || (l.p.comm == "systemctl" && ["reboot", "poweroff", "halt", "kexec"].iter().any(|v| mentions(&l.p.cmd, v)))).last();
         let panic = before.iter().rev().take_while(|e| last - e.t < 5 * MIN).find(|e| matches!(&e.k, Kind::Log { src, msg, .. } if src == "kernel" && ["panic", "BUG:", "Oops", "hung task", "Machine check", "thermal", "watchdog: "].iter().any(|w| msg.contains(w))));
         let d = fmt_dur(up - last);
         let mut rep = Report {
@@ -1197,5 +1260,9 @@ mod tests {
         let d = Data { events: vec![st(0, "a"), ex(1000, 10, 1, "/usr/bin/miapp"), st(100_000, "b")], ..Default::default() };
         let r = Ctx::new(&d).why(None, None, 0, 200_000);
         assert_eq!(r.best.unwrap().cause, "power_loss");
+        // Un reinicio ordenado, y a los dos minutos un corte: el `reboot` no explica el segundo.
+        let d = Data { events: vec![st(0, "a"), ex(50_000, 10, 1, "/sbin/reboot"), st(60_000, "b"), ex(70_000, 11, 1, "/usr/bin/miapp"), st(120_000, "c")], ..Default::default() };
+        let v: Vec<_> = Ctx::new(&d).incidents(0, 200_000).into_iter().map(|r| r.best.unwrap().cause).collect();
+        assert_eq!(v, ["reboot", "power_loss"]);
     }
 }
