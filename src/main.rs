@@ -10,6 +10,7 @@ mod recorder;
 mod redact;
 mod store;
 mod util;
+mod web;
 mod world;
 
 fn main() {

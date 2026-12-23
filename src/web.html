@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>blackbox</title>
+<style>
+:root{color-scheme:light;--bg:#f4f4f2;--surface:#fff;--ink:#191919;--ink2:#5f5f5f;--line:#dededb;--grid:#ececea;--series:#257de0;--fill:#257de022;--crit:#c92c2d;--warn:#8a5a00;--good:#006c10;--head:#191919;--sel:#e8f1fc;--mono:ui-monospace,"SF Mono",Menlo,Consolas,"DejaVu Sans Mono",monospace}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101010;--surface:#191919;--ink:#efefef;--ink2:#a2a2a2;--line:#333;--grid:#262626;--series:#338ced;--fill:#338ced2b;--crit:#f07172;--warn:#fbb315;--good:#3fc454;--head:#efefef;--sel:#1b2c40}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,sans-serif}
+button,input{font:inherit;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:5px 10px;min-height:32px}
+button{cursor:pointer}button:hover{border-color:var(--ink2)}
+button[aria-pressed=true]{background:var(--head);color:var(--bg);border-color:var(--head)}
+:focus-visible{outline:2px solid var(--series);outline-offset:2px}
+header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:12px 20px;background:var(--surface);border-bottom:1px solid var(--line)}
+h1{font-size:16px;margin:0;display:flex;align-items:center;gap:8px}
+h1 i{width:12px;height:12px;border-radius:50%;background:var(--crit);display:block}
+h1 span{font-weight:400;color:var(--ink2)}
+.group{display:flex;gap:4px;flex-wrap:wrap}
+form{margin-left:auto;display:flex;gap:4px;flex:0 1 340px}form input{flex:1;min-width:0}
+main{padding:16px 20px;max-width:1500px;margin:auto;display:grid;gap:16px}
+section,.panel{background:var(--surface);border:1px solid var(--line);border-radius:8px;min-width:0}
+h2{font-size:13px;margin:0;padding:10px 14px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+h2 small{font-weight:400;color:var(--ink2);font-size:13px}
+#tl{position:relative;touch-action:pan-y;user-select:none;padding-bottom:4px}
+#tl svg{display:block;width:100%}
+.clock{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.clock output{font:600 22px var(--mono);letter-spacing:-.02em;font-variant-numeric:tabular-nums}
+.clock .hint{color:var(--ink2);margin-left:auto;font-size:13px}
+.tip{position:absolute;pointer-events:none;background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:8px 10px;font-size:12px;box-shadow:0 4px 14px #0003;z-index:3;white-space:nowrap}
+.tip b{font-family:var(--mono);margin-right:6px}.tip span{color:var(--ink2)}.tip div{display:flex}
+.cols{display:grid;grid-template-columns:minmax(280px,1fr) minmax(0,1.6fr);gap:16px;align-items:start}
+.list{max-height:420px;overflow:auto}
+.inc{display:block;width:100%;text-align:left;border:0;border-bottom:1px solid var(--grid);border-radius:0;padding:10px 14px;background:none}
+.inc:hover{background:var(--sel)}.inc[aria-current=true]{background:var(--sel);box-shadow:inset 3px 0 var(--series)}
+.inc time,.ev time{font:12px var(--mono);color:var(--ink2)}
+.inc p{margin:2px 0 0}.inc .c{color:var(--ink2)}
+.why{padding:14px}.why h3{font-size:18px;line-height:1.3;margin:0 0 4px;text-wrap:balance;overflow-wrap:anywhere}
+.badge{display:inline-block;font-size:12px;font-weight:600;margin-bottom:12px}
+.high{color:var(--good)}.medium{color:var(--warn)}.low,.none{color:var(--crit)}
+ol.steps{list-style:none;margin:0;padding:0}
+.steps li{display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 14px;padding:0 0 12px 16px;border-left:2px solid var(--line);position:relative;margin-left:5px}
+.steps li:last-child{border-color:transparent;padding-bottom:0}
+.steps li::before{content:"";position:absolute;left:-6px;top:5px;width:10px;height:10px;border-radius:50%;background:var(--surface);border:2px solid var(--series)}
+.steps li:first-child::before{border-color:var(--crit);background:var(--crit)}
+.steps time{font:12px/20px var(--mono);color:var(--ink2)}
+.steps pre{grid-column:2;margin:4px 0 0;padding:6px 10px;background:var(--bg);border-radius:4px;font:12px/1.5 var(--mono);overflow:auto}
+.add{color:var(--good)}.del{color:var(--crit)}
+.steps span{overflow-wrap:anywhere}
+.why footer{margin-top:14px;padding-top:12px;border-top:1px solid var(--grid);color:var(--ink2);font-size:13px}
+.scroll{overflow:auto;max-height:460px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th{position:sticky;top:0;background:var(--surface);text-align:left;font-weight:600;color:var(--ink2);padding:7px 14px;border-bottom:1px solid var(--line)}
+td{padding:5px 14px;border-bottom:1px solid var(--grid);vertical-align:top}
+td.n,th.n{text-align:right;font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+td code{font:12px var(--mono);color:var(--ink2);overflow-wrap:anywhere}
+.ev{display:grid;grid-template-columns:auto 74px minmax(0,1fr);gap:0 12px;padding:5px 14px;border-bottom:1px solid var(--grid);font-size:13px}
+.ev span{color:var(--ink2)}.ev p{margin:0;overflow-wrap:anywhere}.ev.now{background:var(--sel)}
+.empty{padding:24px 14px;color:var(--ink2)}
+.ports{padding:10px 14px;color:var(--ink2);font:12px/1.7 var(--mono);border-top:1px solid var(--line)}
+.err{background:var(--crit);color:#fff;padding:10px 20px}
+@media (max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}form{margin-left:0;flex:1 1 100%}main{padding:12px}header{padding:12px}.clock .hint{display:none}.ev{grid-template-columns:auto minmax(0,1fr)}.ev p{grid-column:1/-1}}
+@media (max-width:520px){.hide{display:none}.steps li{grid-template-columns:minmax(0,1fr)}.steps pre{grid-column:1}}
+@media (prefers-reduced-motion:no-preference){#tl{transition:opacity .15s}}
+</style>
+</head>
+<body>
+<div id="err" class="err" role="alert" hidden></div>
+<header>
+  <h1><i></i>blackbox <span id="host"></span></h1>
+  <div class="group" id="ranges"></div>
+  <div class="group"><button id="back">←</button><button id="fwd">→</button></div>
+  <form id="ask"><input id="target" autocomplete="off"><button id="go"></button></form>
+</header>
+<main>
+  <section id="timeline">
+    <div class="clock"><button id="play">▶</button><output id="now"></output><span class="hint" id="hint"></span></div>
+    <div id="tl"></div>
+  </section>
+  <div class="cols">
+    <div class="panel"><h2 id="h-inc"></h2><div class="list" id="inc"></div></div>
+    <div class="panel"><h2 id="h-why"></h2><div class="why" id="why"></div></div>
+  </div>
+  <div class="cols">
+    <div class="panel"><h2 id="h-ev"></h2><div class="list" id="ev" tabindex="0"></div></div>
+    <div class="panel"><h2 id="h-st"></h2><div class="scroll" id="st" tabindex="0"></div></div>
+  </div>
+</main>
+<script nonce="__NONCE__">
+"use strict";
+const DATA=/*__DATA__*/null;
+const ES={ask:"Servicio, programa o PID",go:"¿Por qué falló?",hint:"Arrastra para rebobinar · Mayús + arrastrar para ampliar · flechas para afinar",inc:"Averías",why:"Qué pasó",ev:"Alrededor de ese instante",st:"La máquina en ese instante",noinc:"Ninguna avería en este periodo.",pick:"Elige una avería de la lista o escribe qué falló.",unk:"Causa desconocida",high:"✓ confianza alta",medium:"~ confianza media",low:"? solo una hipótesis",none:"? sin causa clara",also:"También es posible:",then:"En ese momento: ",proc:"Proceso",user:"Usuario",mem:"Memoria",total:"procesos en total",cpu:"CPU",memory:"Memoria",disk:"Disco más lleno",write:"Escritura en disco",net:"Red",chg:"Cambios",all:"Todo",norec:"No se grababa en ese momento.",play:"Reproducir",pause:"Pausa",back:"Periodo anterior",fwd:"Periodo siguiente",noev:"Nada destacable en ese minuto.",ports:"Puertos en escucha: ",fail:"No se pudo consultar: ",n:"averías",changes:"cambios de archivos",snap:"informe guardado"};
+const EN={ask:"Service, program or PID",go:"Why did it fail?",hint:"Drag to rewind · Shift + drag to zoom · arrow keys for fine steps",inc:"Failures",why:"What happened",ev:"Around that moment",st:"The machine at that moment",noinc:"No failures in this period.",pick:"Pick a failure from the list or type what failed.",unk:"Unknown cause",high:"✓ high confidence",medium:"~ medium confidence",low:"? just a hypothesis",none:"? no clear cause",also:"Also possible:",then:"At that moment: ",proc:"Process",user:"User",mem:"Memory",total:"processes in total",cpu:"CPU",memory:"Memory",disk:"Fullest disk",write:"Disk writes",net:"Network",chg:"Changes",all:"All",norec:"Nothing was being recorded then.",play:"Play",pause:"Pause",back:"Previous period",fwd:"Next period",noev:"Nothing notable in that minute.",ports:"Listening ports: ",fail:"Request failed: ",n:"failures",changes:"file changes",snap:"saved report"};
+let L=ES;
+const $=i=>document.getElementById(i);
+const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
+const NS="http://www.w3.org/2000/svg";
+const sv=(t,a,x)=>{const e=document.createElementNS(NS,t);for(const k in a)e.setAttribute(k,a[k]);if(x!=null)e.textContent=x;return e};
+const TOKEN=location.hash.slice(1);
+const p2=n=>String(n).padStart(2,"0");
+const clock=t=>{const d=new Date(t);return p2(d.getHours())+":"+p2(d.getMinutes())+":"+p2(d.getSeconds())};
+const day=t=>{const d=new Date(t);return d.getFullYear()+"-"+p2(d.getMonth()+1)+"-"+p2(d.getDate())};
+const when=(t,ref)=>(day(t)===day(ref)?"":day(t)+" ")+clock(t);
+const bytes=b=>{const u=["B","KB","MB","GB","TB"];let i=0;b=b||0;while(Math.abs(b)>=1024&&i<4){b/=1024;i++}return(i&&Math.abs(b)<100?b.toFixed(1):Math.round(b))+" "+u[i]};
+let info,view={a:0,b:0},t0=0,ov=null,incidents=[],playing=null,range=3600e3,seq=0,live=true;
+
+async function api(path,q){
+  if(DATA){
+    if(path==="at"){let m=DATA.at[0];for(const x of DATA.at)if(x.t<=q.t)m=x;return m}
+    if(path==="events")return DATA.events.filter(x=>x.t>=q.t-6e4&&x.t<=q.t+3e4).slice(-300);
+    if(path==="why")return incidents.find(r=>r.symptom.name===q.target||String(r.symptom.pid)===q.target)||{others:[],context:[],notes:[L.pick]};
+    return DATA[path];
+  }
+  const r=await fetch("/api/"+path+"?"+new URLSearchParams(q||{}),{headers:{"X-Token":TOKEN}});
+  if(!r.ok)throw new Error((await r.text())||r.status);
+  return r.json();
+}
+const guard=f=>async(...a)=>{try{await f(...a);$("err").hidden=true}catch(e){$("err").textContent=L.fail+e.message;$("err").hidden=false}};
+
+const LANES=[["cpu","cpu",v=>v.toFixed(0)+" %",100],["mem","memory",v=>v.toFixed(0)+" %",100],["disk","disk",v=>v.toFixed(0)+" %",100],["write","write",v=>bytes(v)+"/s",0],["net","net",v=>bytes(v)+"/s",0]];
+const H=54,GAP=10,TOP=46;let W=800,PADL=14,PADR=14;
+const X=t=>PADL+(t-view.a)/(view.b-view.a)*(W-PADL-PADR);
+const T=x=>view.a+(x-PADL)/(W-PADL-PADR)*(view.b-view.a);
+function draw(){
+  const box=$("tl");W=box.clientWidth||800;
+  const h=TOP+LANES.length*(H+GAP)+22;
+  const s=sv("svg",{viewBox:`0 0 ${W} ${h}`,height:h,role:"slider",tabindex:0,"aria-label":L.hint,"aria-valuemin":view.a,"aria-valuemax":view.b,"aria-valuenow":t0,"aria-valuetext":day(t0)+" "+clock(t0)});
+  s.append(sv("text",{x:PADL,y:14,"font-size":12,fill:"var(--ink2)"},`${L.inc}: ▲   ${L.chg}: ◆`));
+  // Eje de tiempo
+  const steps=[1,2,5,10,30,60,120,300,600,900,1800,3600,7200,10800,21600,43200,86400,172800,604800].map(x=>x*1e3);
+  const st=steps.find(x=>(view.b-view.a)/x<=W/90)||steps[steps.length-1];
+  const off=new Date(view.a).getTimezoneOffset()*6e4;
+  for(let t=Math.ceil((view.a-off)/st)*st+off;t<=view.b;t+=st){
+    const x=X(t);
+    s.append(sv("line",{x1:x,x2:x,y1:TOP-4,y2:h-20,stroke:"var(--grid)"}));
+    if(x>30&&x<W-30)s.append(sv("text",{x,y:h-5,"font-size":11,"text-anchor":"middle",fill:"var(--ink2)"},st>=864e5?day(t).slice(5):clock(t).slice(0,st<6e4?8:5)));
+  }
+  const labels=[];
+  if(ov)LANES.forEach(([k,name,fmt,fix],i)=>{
+    const v=ov[k],y1=TOP+i*(H+GAP)+H,max=fix||Math.max(1,...v.filter(x=>x!=null)),n=v.length;
+    const px=j=>X(ov.from+(ov.to-ov.from)*(j+.5)/n);
+    let d="",f="",run=[];
+    const flush=()=>{if(run.length){const c=run.map(p=>p[0].toFixed(1)+","+p[1].toFixed(1)).join("L");d+="M"+c;f+=`M${run[0][0].toFixed(1)},${y1}L${c}L${run[run.length-1][0].toFixed(1)},${y1}Z`}run=[]};
+    v.forEach((x,j)=>x==null?flush():run.push([px(j),y1-Math.min(1,x/max)*(H-14)]));flush();
+    s.append(sv("line",{x1:PADL,x2:W-PADR,y1:y1,y2:y1,stroke:"var(--line)"}),sv("path",{d:f,fill:"var(--fill)"}),sv("path",{d,fill:"none",stroke:"var(--series)","stroke-width":1.5,"stroke-linejoin":"round"}));
+    const peak=v.some(x=>x!=null)?fmt(Math.max(...v.filter(x=>x!=null))):"–";
+    const lb=sv("text",{x:PADL,y:y1-H+11,"font-size":12,fill:"var(--ink2)",stroke:"var(--surface)","stroke-width":4,"paint-order":"stroke"},`${L[name]} · máx ${peak}`);
+    labels.push(lb);
+  });
+  if(ov)for(const c of ov.changes){const x=X(c);if(x>=PADL&&x<=W-PADR)s.append(sv("path",{d:`M${x},22l4,5l-4,5l-4,-5Z`,fill:"var(--ink2)"}))}
+  for(const r of incidents){const x=X(r.symptom.t);if(x<PADL||x>W-PADR)continue;
+    s.append(sv("line",{x1:x,x2:x,y1:40,y2:h-20,stroke:"var(--crit)","stroke-width":1,"stroke-dasharray":"2 3",opacity:.55}));
+    s.append(sv("path",{d:`M${x},20l7,13h-14Z`,fill:"var(--crit)",stroke:"var(--surface)","stroke-width":2,"paint-order":"stroke"}))}
+  s.append(...labels);
+  const hx=X(t0);
+  if(hx>=PADL-1&&hx<=W-PADR+1){s.append(sv("line",{id:"head",x1:hx,x2:hx,y1:16,y2:h-20,stroke:"var(--head)","stroke-width":2}));s.append(sv("circle",{cx:hx,cy:16,r:5,fill:"var(--head)"}))}
+  const had=box.querySelector("svg")===document.activeElement;
+  const tip=box.querySelector(".tip");box.replaceChildren(s);if(tip)box.append(tip);if(had)s.focus();
+  $("now").textContent=day(t0)+" "+clock(t0);
+}
+function tip(ev){
+  const box=$("tl"),r=box.getBoundingClientRect(),x=ev.clientX-r.left;let e=box.querySelector(".tip");
+  if(!ov||x<PADL||x>W-PADR){e&&e.remove();return}
+  if(!e){e=el("div","tip");box.append(e)}
+  const t=T(x),i=Math.min(ov.cpu.length-1,Math.max(0,Math.floor((t-ov.from)/(ov.to-ov.from)*ov.cpu.length)));
+  e.replaceChildren(el("div","",when(t,t0)));
+  for(const[k,n,f]of LANES){const d=el("div");d.append(el("b","",ov[k][i]==null?"–":f(ov[k][i])),el("span","",L[n]));e.append(d)}
+  for(const q of incidents.filter(q=>Math.abs(X(q.symptom.t)-x)<8).slice(0,3))e.append(el("div","none","▲ "+q.symptom.text));
+  e.style.left=Math.max(4,Math.min(W-e.offsetWidth-8,x+14))+"px";e.style.top="44px";
+}
+const clamp=t=>Math.min(info.t1,Math.max(info.t0,t));
+let deb;
+function seek(t,now){t0=clamp(t);live=false;
+  if(t0<view.a||t0>view.b){const w=view.b-view.a;view.a=t0-w/2;view.b=t0+w/2;load()}
+  draw();clearTimeout(deb);deb=setTimeout(guard(state),now?0:120)}
+
+async function state(){
+  const my=++seq,[s,ev]=await Promise.all([api("at",{t:Math.round(t0)}),api("events",{t:Math.round(t0)})]);
+  if(my!==seq)return;
+  const h=$("h-st");h.replaceChildren(L.st,el("small","",s.total+" "+L.total));
+  const b=$("st");b.replaceChildren();
+  if(!s.sampled||t0-s.sampled>7e4)b.append(el("div","empty",L.norec));
+  else{
+    const tb=el("table"),hd=el("tr");
+    for(const[x,c]of[["PID","n"],["CPU","n"],[L.mem,"n"],[L.user,"hide"],[L.proc,""]])hd.append(el("th",c,x));
+    const th=el("thead");th.append(hd);tb.append(th);const bd=el("tbody");
+    for(const p of s.procs){const r=el("tr"),n=el("td");n.append(p.name+" ",el("code","",p.cmd));
+      r.append(el("td","n",p.pid),el("td","n",p.cpu.toFixed(1)+" %"),el("td","n",bytes(p.rss)),el("td","hide",p.user),n);bd.append(r)}
+    tb.append(bd);b.append(tb);
+    if(s.listeners.length)b.append(el("div","ports",L.ports+s.listeners.map(l=>l.port+" "+l.comm).join(" · ")));
+  }
+  const e=$("ev");e.replaceChildren();if(!ev.length)e.append(el("div","empty",L.noev));
+  let near=null;
+  for(const x of ev){const d=el("div","ev");d.append(el("time","",clock(x.t)),el("span","",x.k),el("p","",x.text));e.append(d);if(x.t<=t0+500)near=d}
+  if(near){near.classList.add("now");e.scrollTop=Math.max(0,near.offsetTop-e.offsetTop-150)}
+}
+function showWhy(r){
+  const w=$("why");w.replaceChildren();$("h-why").replaceChildren(L.why);
+  if(!r||!r.symptom){w.append(el("div","empty",r&&r.notes[0]||L.pick));return}
+  $("h-why").append(el("small","",r.symptom.text));
+  w.append(el("h3","",r.best?r.best.title:L.unk));
+  const c=r.confidence||"none";w.append(el("div","badge "+c,L[c]));
+  const o=el("ol","steps"),steps=[{t:r.symptom.t,text:r.symptom.text},...(r.best?r.best.steps:[])];
+  for(const s of steps){const li=el("li"),ls=s.text.split("\n");li.append(el("time","",when(s.t,r.symptom.t)),el("span","",ls[0]));
+    if(ls.length>1){const p=el("pre");for(const l of ls.slice(1)){const k=l.trim()[0];p.append(el("div",k==="+"?"add":k==="-"?"del":"",l.trim()))}li.append(p)}o.append(li)}
+  w.append(o);
+  const f=el("footer");if(r.context.length)f.append(el("div","",L.then+r.context.join(" · ")));
+  for(const n of r.notes)f.append(el("div","",n));
+  if(r.others.length)f.append(el("div","",L.also+" "+r.others.map(x=>x.title).join("; ")));
+  if(f.childNodes.length)w.append(f);
+}
+function listInc(){
+  const b=$("inc");b.replaceChildren();$("h-inc").replaceChildren(L.inc,el("small","",incidents.length+" "+L.n));
+  if(!incidents.length)b.append(el("div","empty",L.noinc));
+  for(const r of[...incidents].reverse()){const e=el("button","inc");e.append(el("time","",when(r.symptom.t,info.t1)),el("p","",r.symptom.text),el("p","c",(r.best?"→ "+r.best.title:"→ "+L.unk)));
+    e.onclick=()=>{b.querySelectorAll("[aria-current]").forEach(x=>x.removeAttribute("aria-current"));e.setAttribute("aria-current","true");showWhy(r);seek(r.symptom.t,true)};b.append(e)}
+}
+let lseq=0;
+const load=guard(async()=>{
+  const my=++lseq;$("tl").style.opacity=.6;
+  try{const q={from:Math.round(view.a),to:Math.round(view.b)};
+    const[o,i]=await Promise.all([api("overview",{...q,n:Math.max(100,Math.round(W/3))}),api("incidents",q)]);
+    if(my!==lseq)return;ov=o;incidents=i;listInc();draw()}
+  finally{if(my===lseq)$("tl").style.opacity=1}
+});
+function setRange(ms,end){range=ms;const all=!ms;view.b=all?info.t1:Math.max(end??info.t1,info.t0+1e3);view.a=all?info.t0:view.b-ms;if(view.b-view.a<1e4)view.a=view.b-1e4;
+  document.querySelectorAll("#ranges button").forEach(b=>b.setAttribute("aria-pressed",String(+b.dataset.ms===range)));load()}
+
+const tl=$("tl");let drag=null;
+const at=e=>T(e.clientX-tl.getBoundingClientRect().left);
+tl.addEventListener("pointerdown",e=>{if(e.button)return;stop();tl.setPointerCapture(e.pointerId);drag={t:at(e),zoom:e.shiftKey};if(!drag.zoom)seek(at(e))});
+tl.addEventListener("pointermove",e=>{tip(e);if(drag&&!drag.zoom)seek(at(e))});
+tl.addEventListener("pointerup",e=>{if(drag&&drag.zoom){const a=Math.min(drag.t,at(e)),b=Math.max(drag.t,at(e));if(b-a>5e3){view={a,b};range=-1;document.querySelectorAll("#ranges button").forEach(b=>b.setAttribute("aria-pressed","false"));load()}}
+  else if(drag){const r=incidents.find(r=>Math.abs(X(r.symptom.t)-X(at(e)))<8);if(r){showWhy(r);seek(r.symptom.t,true)}}drag=null});
+tl.addEventListener("pointerleave",()=>{const x=tl.querySelector(".tip");x&&x.remove()});
+tl.addEventListener("keydown",e=>{const s=(view.b-view.a)/100*(e.shiftKey?10:1);const m={ArrowLeft:-s,ArrowRight:s};if(m[e.key]){e.preventDefault();stop();seek(t0+m[e.key])}else if(e.key==="Home"){seek(view.a)}else if(e.key==="End"){seek(view.b)}});
+function stop(){if(playing){clearInterval(playing);playing=null;$("play").textContent="▶";$("play").title=L.play;$("play").setAttribute("aria-label",L.play)}}
+$("play").onclick=()=>{if(playing)return stop();$("play").textContent="❚❚";$("play").title=L.pause;$("play").setAttribute("aria-label",L.pause);if(t0>=Math.min(view.b,info.t1)-1e3)t0=view.a;
+  let last=0;playing=setInterval(()=>{const t=t0+(view.b-view.a)/400;if(t>=Math.min(view.b,info.t1)){stop();return}t0=t;draw();if(Date.now()-last>400){last=Date.now();guard(state)()}},100)};
+$("back").onclick=()=>shift(-1);$("fwd").onclick=()=>shift(1);
+function shift(d){const w=view.b-view.a;let b=Math.min(info.t1+w*.02,Math.max(info.t0+w*.5,view.b+d*w*.8));view={a:b-w,b};load()}
+$("ask").onsubmit=guard(async e=>{e.preventDefault();const v=$("target").value.trim();if(!v)return;const r=await api("why",{target:v});showWhy(r);if(r.symptom)seek(r.symptom.t,true)});
+addEventListener("resize",()=>draw());
+
+guard(async()=>{
+  info=await api("info");L=info.lang==="en"?EN:ES;document.documentElement.lang=info.lang;
+  $("host").textContent=info.host+(DATA?" · "+L.snap:"");$("target").placeholder=L.ask;$("target").setAttribute("aria-label",L.ask);$("go").textContent=L.go;$("hint").textContent=L.hint;
+  $("h-ev").textContent=L.ev;$("play").title=L.play;$("play").setAttribute("aria-label",L.play);$("back").title=L.back;$("back").setAttribute("aria-label",L.back);$("fwd").title=L.fwd;$("fwd").setAttribute("aria-label",L.fwd);
+  if(DATA){$("back").hidden=$("fwd").hidden=true}
+  const rs=DATA?[[L.all,0]]:[["15 min",9e5],["1 h",36e5],["6 h",216e5],["24 h",864e5],["7 d",6048e5],[L.all,0]];
+  for(const[n,ms]of rs){const b=el("button","",n);b.dataset.ms=ms;b.onclick=()=>setRange(ms,ms?Math.min(info.t1,Math.max(t0+ms/2,info.t0+ms)):0);$("ranges").append(b)}
+  t0=info.t1;showWhy(null);W=$("tl").clientWidth;setRange(DATA||info.t1-info.t0<36e5?0:36e5);await state();
+  // En directo mientras nadie haya movido el cabezal.
+  if(!DATA)setInterval(guard(async()=>{if(document.hidden||playing)return;const i=await api("info");info.t1=i.t1;if(live){t0=i.t1;setRange(range<0?36e5:range);await state()}}),5000);
+})();
+</script>
+</body>
+</html>

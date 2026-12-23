@@ -103,6 +103,21 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Abre la línea de tiempo en el navegador
+    Web {
+        /// Dirección y puerto
+        #[arg(long, default_value = "127.0.0.1:7070")]
+        listen: String,
+        /// Token fijo (por defecto, uno nuevo cada vez)
+        #[arg(long, env = "BLACKBOX_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+    },
+    /// Guarda un periodo en un único HTML, para compartir un post-mortem
+    Report {
+        out: PathBuf,
+        #[command(flatten)]
+        range: Range,
+    },
     /// Estado de la grabación
     Status,
     /// Copia un periodo a otro directorio, para analizarlo en otra máquina
@@ -169,6 +184,14 @@ pub fn main() -> Result<(), String> {
                 }
                 if json { println!("{v}") } else { println!("{}  {:<9} {}", dim(&fmt_rel_day(e.t, b)), k, text) }
             }
+            Ok(())
+        }
+        Cmd::Web { listen, token } => crate::web::serve(dir, &listen, token),
+        Cmd::Report { out, range } => {
+            let (a, b) = resolve(&range, 3_600_000)?;
+            crate::web::report(&dir, &out, a, b)?;
+            let o = out.display();
+            println!("{}", tr!("{o} listo. Contiene órdenes, rutas y logs: revísalo antes de compartirlo.", "{o} ready. It contains commands, paths and logs: review it before sharing."));
             Ok(())
         }
         Cmd::Status => status(&dir),
@@ -261,7 +284,7 @@ fn print_report(r: &Report) {
     println!();
 }
 
-fn boring(e: &Event, w: &World) -> bool {
+pub fn boring(e: &Event, w: &World) -> bool {
     match &e.k {
         Kind::Exec { .. } | Kind::Write { .. } => true,
         Kind::Exit { code, sig, known, .. } => {
