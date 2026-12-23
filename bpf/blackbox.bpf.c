@@ -323,7 +323,7 @@ INLINE int is_open(long nr) { return nr == NR_openat || nr == NR_open || nr == N
 
 INLINE void failed_open(struct pt_regs *regs, long nr, long ret) {
     const char *upath = 0;
-    if (nr == NR_open) READ(upath, ARG1(regs));
+    if (nr == NR_open || nr == NR_execve) READ(upath, ARG1(regs));
     else READ(upath, ARG2(regs));
     u32 z = 0, pid = bpf_get_current_pid_tgid() >> 32;
     struct lastopen *lo = bpf_map_lookup_elem(&SCRATCH, &z);
@@ -388,7 +388,7 @@ int bb_sysexit(struct raw_args *ctx) {
     if (ret < -200) return 0; // -ERESTART* internos
     SYSCALL_NR(nr, regs);
     int err = -ret;
-    if (is_open(nr) && (err == 2 || err == 13)) failed_open(regs, nr, ret);
+    if ((is_open(nr) || nr == NR_execve) && (err == 2 || err == 13)) failed_open(regs, nr, ret);
     if (!interesting(err, nr)) return 0;
 
     struct ekey k = { .pid = bpf_get_current_pid_tgid() >> 32, .nr = nr, .err = err };

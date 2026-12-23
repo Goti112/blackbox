@@ -118,6 +118,14 @@ enum Cmd {
         #[command(flatten)]
         range: Range,
     },
+    /// Instala blackbox como servicio de systemd y empieza a grabar
+    Install,
+    /// Quita el servicio
+    Uninstall {
+        /// Borra también lo grabado
+        #[arg(long)]
+        purge: bool,
+    },
     /// Estado de la grabación
     Status,
     /// Copia un periodo a otro directorio, para analizarlo en otra máquina
@@ -194,6 +202,8 @@ pub fn main() -> Result<(), String> {
             println!("{}", tr!("{o} listo. Contiene órdenes, rutas y logs: revísalo antes de compartirlo.", "{o} ready. It contains commands, paths and logs: review it before sharing."));
             Ok(())
         }
+        Cmd::Install => crate::install::install(),
+        Cmd::Uninstall { purge } => crate::install::uninstall(purge),
         Cmd::Status => status(&dir),
         Cmd::Export { out, range } => {
             let (a, b) = resolve(&range, 3_600_000)?;
