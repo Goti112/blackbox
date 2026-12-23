@@ -78,7 +78,16 @@ impl World {
     /// El proceso que tenía ese PID en `t` (o el último que lo tuvo antes).
     pub fn get(&self, pid: u32, t: i64) -> Option<&Life> {
         let v = self.by_pid.get(&pid)?;
-        v.iter().rev().map(|i| &self.lives[*i]).find(|l| l.p.start.min(l.t_seen) <= t + 50)
+        let seen = |slack| v.iter().rev().map(|i| &self.lives[*i]).find(|l| l.p.start.min(l.t_seen) <= t + slack);
+        seen(0).or_else(|| seen(50))
+    }
+
+    /// Como `get`, pero si el proceso hizo exec en ese mismo instante elige el
+    /// programa que coincide con el nombre visto por el kernel.
+    pub fn get_as(&self, pid: u32, t: i64, comm: &str) -> Option<&Life> {
+        self.by_pid.get(&pid)?.iter().rev().map(|i| &self.lives[*i])
+            .find(|l| l.p.comm == comm && (l.p.start - 50..=l.end.unwrap_or(i64::MAX).saturating_add(50)).contains(&t))
+            .or_else(|| self.get(pid, t))
     }
 
     pub fn ancestors(&self, pid: u32, t: i64) -> Vec<&Life> {

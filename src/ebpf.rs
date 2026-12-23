@@ -41,6 +41,7 @@ impl Raw {
     pub fn comm(&self) -> String { cstr(&self.comm) }
     pub fn text(&self) -> String { cstr(&self.data) }
     pub fn ip(&self) -> String { fmt_ip(self.family, &self.addr) }
+    pub fn dev(&self) -> u32 { u32::from_ne_bytes(self.addr[..4].try_into().unwrap()) }
     pub fn login(&self) -> Option<u32> { (self.loginuid != u32::MAX).then_some(self.loginuid) }
 }
 

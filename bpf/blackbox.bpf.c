@@ -287,21 +287,27 @@ int bb_sock(struct tp_sock *c) {
     return 0;
 }
 
-INLINE void count_write(struct task_struct *t, u32 fd, u64 bytes, u64 creates) {
+// Dispositivo del archivo normal abierto en `fd`; 0 si no lo es.
+INLINE u32 fd_dev(struct task_struct *t, u32 fd) {
     struct files_struct *fs = 0; struct fdtable *ft = 0; struct file **arr = 0, *f = 0;
     struct inode *in = 0; struct super_block *sb = 0;
-    u16 mode = 0; unsigned int max = 0;
-    READ(fs, t->files); if (!fs) return;
-    READ(ft, fs->fdt); if (!ft) return;
-    READ(max, ft->max_fds); if (fd >= max) return;
-    READ(arr, ft->fd); if (!arr) return;
-    bpf_probe_read_kernel(&f, sizeof(f), arr + fd); if (!f) return;
-    READ(in, f->f_inode); if (!in) return;
+    u16 mode = 0; unsigned int max = 0; u32 dev = 0;
+    READ(fs, t->files); if (!fs) return 0;
+    READ(ft, fs->fdt); if (!ft) return 0;
+    READ(max, ft->max_fds); if (fd >= max) return 0;
+    READ(arr, ft->fd); if (!arr) return 0;
+    bpf_probe_read_kernel(&f, sizeof(f), arr + fd); if (!f) return 0;
+    READ(in, f->f_inode); if (!in) return 0;
     READ(mode, in->i_mode);
-    if ((mode & 0170000) != 0100000) return; // solo archivos normales
-    READ(sb, in->i_sb); if (!sb) return;
-    struct wkey k = { .pid = bpf_get_current_pid_tgid() >> 32 };
-    READ(k.dev, sb->s_dev);
+    if ((mode & 0170000) != 0100000) return 0;
+    READ(sb, in->i_sb); if (!sb) return 0;
+    READ(dev, sb->s_dev);
+    return dev;
+}
+
+INLINE void count_write(struct task_struct *t, u32 fd, u64 bytes, u64 creates) {
+    struct wkey k = { .pid = bpf_get_current_pid_tgid() >> 32, .dev = fd_dev(t, fd) };
+    if (!k.dev) return;
     struct wval *v = bpf_map_lookup_elem(&WRITES, &k);
     if (v) {
         __sync_fetch_and_add(&v->bytes, bytes);
@@ -344,6 +350,19 @@ INLINE int interesting(int err, long nr) {
     return 0;
 }
 
+// Descriptor de salida de las llamadas que escriben; -1 si no es una de ellas.
+INLINE long out_fd(long nr, struct pt_regs *regs) {
+    unsigned long fd = -1;
+    switch (nr) {
+    case NR_write: case NR_pwrite64: case NR_writev: case NR_pwritev:
+    case NR_pwritev2: case NR_sendfile: case NR_fallocate:
+        READ(fd, ARG1(regs)); break;
+    case NR_copy_file_range: case NR_splice:
+        READ(fd, ARG3(regs)); break;
+    }
+    return (long)(int)fd;
+}
+
 struct raw_args { u64 args[2]; };
 SEC("raw_tracepoint/sys_exit")
 int bb_sysexit(struct raw_args *ctx) {
@@ -352,7 +371,7 @@ int bb_sysexit(struct raw_args *ctx) {
     long nr = -1;
     if (ret >= 0) {
         SYSCALL_NR(nr, regs);
-        unsigned long fd = 0, len = ret;
+        unsigned long len = ret;
         if (is_open(nr)) { // O_CREAT: para saber quién agota los inodos
             if (nr == NR_openat2) return 0;
             if (nr == NR_open) READ(len, ARG2(regs));
@@ -360,16 +379,9 @@ int bb_sysexit(struct raw_args *ctx) {
             if (len & 0100) count_write((void *)bpf_get_current_task(), ret, 0, 1);
             return 0;
         }
-        switch (nr) {
-        case NR_write: case NR_pwrite64: case NR_writev: case NR_pwritev:
-        case NR_pwritev2: case NR_sendfile:
-            READ(fd, ARG1(regs)); break;
-        case NR_copy_file_range: case NR_splice:
-            READ(fd, ARG3(regs)); break;
-        case NR_fallocate:
-            READ(fd, ARG1(regs)); READ(len, ARG4(regs)); break;
-        default: return 0;
-        }
+        long fd = out_fd(nr, regs);
+        if (fd < 0) return 0;
+        if (nr == NR_fallocate) READ(len, ARG4(regs));
         if (len) count_write((void *)bpf_get_current_task(), fd, len, 0);
         return 0;
     }
@@ -404,6 +416,8 @@ int bb_sysexit(struct raw_args *ctx) {
         else READ(upath, ARG2(regs));
         bpf_probe_read_user_str(e->data, 200, upath);
     }
+    long fd = out_fd(nr, regs);
+    if (fd >= 0) *(u32 *)e->addr = fd_dev((void *)bpf_get_current_task(), fd); // en qué disco
     if (nr == NR_bind) {
         struct { u16 family, port; } sa = {};
         const void *usa = 0;

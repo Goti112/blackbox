@@ -189,7 +189,7 @@ impl Recorder {
                 }
                 None => (String::new(), None),
             };
-            self.ev(now_ms(), c.pid, Kind::File { path: c.path, op: c.op, by, user, diff: c.diff });
+            self.ev(c.t, c.pid, Kind::File { path: c.path, op: c.op, by, user, diff: c.diff });
         }
     }
 
@@ -310,7 +310,10 @@ impl Recorder {
             }
             ebpf::ERR => {
                 let call = call_name(r.b);
-                let arg = if call == "bind" && r.dport != 0 { format!(":{}", r.dport) } else { r.text() };
+                let arg = if call == "bind" && r.dport != 0 { format!(":{}", r.dport) } else if r.dev() != 0 {
+                    // Escritura fallida: la ruta del disco afectado.
+                    self.mounts.iter().find(|m| m.dev == r.dev()).map_or_else(String::new, |m| m.path.clone())
+                } else { r.text() };
                 self.ev(t, r.pid, Kind::Err { errno: r.a, call, comm: r.comm(), count: r.n, arg });
             }
             _ => {}
@@ -322,9 +325,7 @@ impl Recorder {
         let slow = round.is_multiple_of(5);
         let mut out: procfs::Out = vec![("tick".into(), dt)];
         procfs::system(rates, dt, &mut out);
-        if slow {
-            self.mounts = procfs::mounts();
-        }
+        self.mounts = procfs::mounts();
         procfs::fs_usage(&self.mounts, &mut out);
         let mut alive = HashSet::new();
         let mut fresh = vec![];
