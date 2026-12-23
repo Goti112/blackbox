@@ -1,0 +1,609 @@
+{
+ "seed": 7,
+ "set": "reserva",
+ "ebpf": true,
+ "total": 42,
+ "good": 33,
+ "sure_wrong": 3,
+ "invented": 3,
+ "controls": 6,
+ "rows": [
+  {
+   "target": "mediadaemon849",
+   "t": 1798067813.9712563,
+   "causes": [
+    "file_missing",
+    "app_error"
+   ],
+   "culprit": null,
+   "i": 0,
+   "scenario": "module_removed",
+   "seed": 0.3723975427257312,
+   "ok": true,
+   "got": "app_error",
+   "confidence": "low"
+  },
+  {
+   "target": "feeddaemon622",
+   "t": 1798067814.1078656,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 5,
+   "scenario": "innocent_enospc",
+   "seed": 0.6803999731817859,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "voucherrelay766",
+   "t": 1798067814.563638,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "pricingworker477.py",
+   "i": 3,
+   "scenario": "disk_python_job",
+   "seed": 0.05960116996623266,
+   "ok": false,
+   "got": "disk_full (culpable: 'python3 → /srv/bbx4/out.csv')",
+   "confidence": "high"
+  },
+  {
+   "target": "searchdaemon540",
+   "t": 1798067815.0201654,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "rules.yaml",
+   "i": 2,
+   "scenario": "reload_breaks",
+   "seed": 0.06278897497332314,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "medium"
+  },
+  {
+   "target": "auditcore330",
+   "t": 1798067816.3691633,
+   "causes": [
+    "oom"
+   ],
+   "culprit": "feedrelay853",
+   "i": 4,
+   "scenario": "oom_neighbour",
+   "seed": 0.20595871281932654,
+   "ok": false,
+   "got": "oom (culpable: 'auditcore330')",
+   "confidence": "medium"
+  },
+  {
+   "target": "geogate152",
+   "t": 1798067817.5946395,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "21000",
+   "i": 6,
+   "scenario": "remote_refused",
+   "seed": 0.4275923056694029,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "searchhub843",
+   "t": 1798067818.7785366,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "searchdaemon595.sh",
+   "i": 8,
+   "scenario": "restarted_by_hand",
+   "seed": 0.5855618635076387,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "reportcore862",
+   "t": 1798067820.5391026,
+   "causes": [
+    "fd_exhaustion"
+   ],
+   "culprit": "reportcore862",
+   "i": 10,
+   "scenario": "slow_leak_fd",
+   "seed": 0.29976699686368236,
+   "ok": true,
+   "got": "fd_exhaustion",
+   "confidence": "high"
+  },
+  {
+   "target": "ordersrelay789",
+   "t": 1798067821.410443,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "quoterelay226.sh",
+   "i": 11,
+   "scenario": "restarted_by_hand",
+   "seed": 0.7943794815224912,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "billingsvc954",
+   "t": 1798067822.3500235,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "21004",
+   "i": 12,
+   "scenario": "remote_refused",
+   "seed": 0.6989944337295713,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "notifyrelay916",
+   "t": 1798067823.4049878,
+   "causes": [
+    "process_limit"
+   ],
+   "culprit": "notifyrelay916",
+   "i": 13,
+   "scenario": "thread_limit",
+   "seed": 0.24409651072215288,
+   "ok": true,
+   "got": "process_limit",
+   "confidence": "high"
+  },
+  {
+   "target": "voucherhub336",
+   "t": 1798067826.1986017,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "chatrelay476.py",
+   "i": 14,
+   "scenario": "disk_python_job",
+   "seed": 0.574423710258671,
+   "ok": false,
+   "got": "disk_full (culpable: 'python3 → /srv/bbx15/out.csv')",
+   "confidence": "high"
+  },
+  {
+   "target": "reportsvc720",
+   "t": 1798067827.9760315,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "rules.yaml",
+   "i": 15,
+   "scenario": "reload_breaks",
+   "seed": 0.5251965038114514,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "medium"
+  },
+  {
+   "target": "quoteproxy177",
+   "t": 1798067829.1444783,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "mediacore208.*billingcore653.*killed",
+   "i": 16,
+   "scenario": "chain_of_three",
+   "seed": 0.8751374955734289,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "tokenworker901",
+   "t": 1798067832.5067914,
+   "causes": [
+    "file_missing",
+    "app_error"
+   ],
+   "culprit": null,
+   "i": 18,
+   "scenario": "module_removed",
+   "seed": 0.2879377648901865,
+   "ok": true,
+   "got": "app_error",
+   "confidence": "low"
+  },
+  {
+   "target": "geoproxy529",
+   "t": 1798067833.3155622,
+   "causes": [
+    "fd_exhaustion"
+   ],
+   "culprit": "geoproxy529",
+   "i": 19,
+   "scenario": "slow_leak_fd",
+   "seed": 0.9801748474925821,
+   "ok": true,
+   "got": "fd_exhaustion",
+   "confidence": "high"
+  },
+  {
+   "target": "orderssvc589",
+   "t": 1798067835.4126344,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 9,
+   "scenario": "probes_ports_then_dies",
+   "seed": 0.45318437637077535,
+   "ok": false,
+   "got": "port_conflict",
+   "confidence": "low"
+  },
+  {
+   "target": "ordersproxy872",
+   "t": 1798067838.3781247,
+   "causes": [
+    "bad_config",
+    "binary_changed"
+   ],
+   "culprit": "ordersproxy872",
+   "i": 21,
+   "scenario": "script_edited",
+   "seed": 0.4181228217852272,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "pricingworker672",
+   "t": 1798067839.8792562,
+   "causes": [
+    "port_conflict",
+    "bad_config"
+   ],
+   "culprit": "reportworker446|server.ini",
+   "i": 22,
+   "scenario": "port_changed_in_config",
+   "seed": 0.7571409295652494,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "quoteproxy111",
+   "t": 1798067844.9660432,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "rules.yaml",
+   "i": 24,
+   "scenario": "reload_breaks",
+   "seed": 0.4889631004758056,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "medium"
+  },
+  {
+   "target": "tokenapi285",
+   "t": 1798067846.4097636,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 17,
+   "scenario": "probes_ports_then_dies",
+   "seed": 0.7294452894392176,
+   "ok": false,
+   "got": "port_conflict",
+   "confidence": "low"
+  },
+  {
+   "target": "catalogcore436",
+   "t": 1798067848.9183428,
+   "causes": [
+    "port_conflict"
+   ],
+   "culprit": "catalogsync928",
+   "i": 25,
+   "scenario": "worker_hits_error",
+   "seed": 0.03920725704743766,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "tokendaemon634",
+   "t": 1798067850.6079118,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 26,
+   "scenario": "innocent_enospc",
+   "seed": 0.6682158565343952,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "ordersrelay426",
+   "t": 1798067852.8381886,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 20,
+   "scenario": "probes_ports_then_dies",
+   "seed": 0.11806577825496212,
+   "ok": false,
+   "got": "port_conflict",
+   "confidence": "low"
+  },
+  {
+   "target": "chatdaemon110",
+   "t": 1798067853.0378585,
+   "causes": [
+    "fd_exhaustion"
+   ],
+   "culprit": "chatdaemon110",
+   "i": 27,
+   "scenario": "slow_leak_fd",
+   "seed": 0.7645708662128131,
+   "ok": true,
+   "got": "fd_exhaustion",
+   "confidence": "high"
+  },
+  {
+   "target": "catalogproxy627",
+   "t": 1798067853.4350283,
+   "causes": [
+    "process_limit"
+   ],
+   "culprit": "catalogproxy627",
+   "i": 28,
+   "scenario": "thread_limit",
+   "seed": 0.573025940277384,
+   "ok": true,
+   "got": "process_limit",
+   "confidence": "high"
+  },
+  {
+   "target": "tokencore811",
+   "t": 1798067857.4025326,
+   "causes": [
+    "port_conflict",
+    "bad_config"
+   ],
+   "culprit": "notifysvc842|server.ini",
+   "i": 30,
+   "scenario": "port_changed_in_config",
+   "seed": 0.31374751284809677,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "geodaemon914",
+   "t": 1798067857.5741262,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "mailhub276.py",
+   "i": 29,
+   "scenario": "disk_python_job",
+   "seed": 0.8754778118308882,
+   "ok": false,
+   "got": "disk_full (culpable: 'python3 → /srv/bbx30/out.csv')",
+   "confidence": "high"
+  },
+  {
+   "target": "reportapi602",
+   "t": 1798067857.8200374,
+   "causes": [
+    "port_conflict"
+   ],
+   "culprit": "chatapi150",
+   "i": 32,
+   "scenario": "worker_hits_error",
+   "seed": 0.5943698771050184,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "pricingworker271",
+   "t": 1798067857.9077265,
+   "causes": [
+    "bad_config",
+    "binary_changed"
+   ],
+   "culprit": "pricingworker271",
+   "i": 31,
+   "scenario": "script_edited",
+   "seed": 0.6952953662736593,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "searchsvc184",
+   "t": 1798067860.7230797,
+   "causes": [
+    "process_limit"
+   ],
+   "culprit": "searchsvc184",
+   "i": 36,
+   "scenario": "thread_limit",
+   "seed": 0.9446810951079374,
+   "ok": true,
+   "got": "process_limit",
+   "confidence": "high"
+  },
+  {
+   "target": "stockproxy258",
+   "t": 1798067861.462965,
+   "causes": [
+    "port_conflict"
+   ],
+   "culprit": "ledgerproxy126",
+   "i": 34,
+   "scenario": "worker_hits_error",
+   "seed": 0.45620533130141305,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "ledgersvc477",
+   "t": 1798067861.5463967,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 33,
+   "scenario": "innocent_enospc",
+   "seed": 0.5798952042824922,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "auditworker595",
+   "t": 1798067862.4767747,
+   "causes": [
+    "file_missing",
+    "app_error"
+   ],
+   "culprit": null,
+   "i": 37,
+   "scenario": "module_removed",
+   "seed": 0.47409833741964447,
+   "ok": true,
+   "got": "app_error",
+   "confidence": "low"
+  },
+  {
+   "target": "auditapi378",
+   "t": 1798067864.0259907,
+   "causes": [
+    "oom"
+   ],
+   "culprit": "sessioncore543",
+   "i": 35,
+   "scenario": "oom_neighbour",
+   "seed": 0.8399677805125414,
+   "ok": false,
+   "got": "oom (culpable: 'auditapi378')",
+   "confidence": "medium"
+  },
+  {
+   "target": "assetsvc739",
+   "t": 1798067866.0986562,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "21026",
+   "i": 41,
+   "scenario": "remote_refused",
+   "seed": 0.6471288545276688,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "sessiondaemon604",
+   "t": 1798067866.2199507,
+   "causes": [
+    "port_conflict",
+    "bad_config"
+   ],
+   "culprit": "geosvc345|server.ini",
+   "i": 40,
+   "scenario": "port_changed_in_config",
+   "seed": 0.7014920213044239,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "ledgerproxy134",
+   "t": 1798067866.79519,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "tokensvc123.*searchcore964.*killed",
+   "i": 38,
+   "scenario": "chain_of_three",
+   "seed": 0.6641522054746745,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "voucherhub162",
+   "t": 1798067867.2972467,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "ledgerworker651.*ledgersync635.*killed",
+   "i": 39,
+   "scenario": "chain_of_three",
+   "seed": 0.060669427597219716,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "sessiondaemon530",
+   "t": 1798067870.4058409,
+   "causes": [
+    "oom"
+   ],
+   "culprit": "assetworker336",
+   "i": 42,
+   "scenario": "oom_neighbour",
+   "seed": 0.9930959394666341,
+   "ok": false,
+   "got": "oom (culpable: 'sessiondaemon530')",
+   "confidence": "medium"
+  },
+  {
+   "target": "feedsync673",
+   "t": 1798067870.597029,
+   "causes": [
+    "bad_config",
+    "binary_changed"
+   ],
+   "culprit": "feedsync673",
+   "i": 44,
+   "scenario": "script_edited",
+   "seed": 0.28459553209414923,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "feedproxy835",
+   "t": 1798067870.8473477,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "voucherrelay302.sh",
+   "i": 43,
+   "scenario": "restarted_by_hand",
+   "seed": 0.8219247866097149,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  }
+ ]
+}

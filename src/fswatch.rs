@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 const MAX_TEXT: u64 = 64 << 10;
 const MAX_DIRS: usize = 4096;
 
-pub struct Change { pub path: String, pub op: FileOp, pub pid: u32, pub diff: String }
+pub struct Change { pub path: String, pub op: FileOp, pub pid: u32, pub diff: String,
+    /// Cuándo, según el propio sistema de archivos.
+    pub t: i64 }
 
 #[derive(Clone, PartialEq)]
 struct Base { mode: u32, uid: u32, gid: u32, size: u64, mtime: (i64, i64), ino: u64, text: Option<String> }
@@ -228,7 +230,7 @@ impl Watcher {
     }
 
     fn compare(&mut self, p: &Path, pid: u32) -> Option<Change> {
-        let change = |op, diff| Some(Change { path: p.to_string_lossy().into_owned(), op, pid, diff });
+        let change = |op, diff| Some(Change { path: p.to_string_lossy().into_owned(), op, pid, diff, t: changed_at(p) });
         let old = self.base.get(p).cloned();
         let new = read_base(p);
         match (old, new) {
@@ -267,6 +269,16 @@ impl Watcher {
             }
         }
     }
+}
+
+/// `ctime` del archivo o, si ya no está, de su directorio.
+fn changed_at(p: &Path) -> i64 {
+    let now = crate::util::now_ms();
+    fs::metadata(p).or_else(|_| fs::metadata(p.parent().unwrap_or(p)))
+        .map(|m| m.ctime() * 1000 + m.ctime_nsec() / 1_000_000)
+        .ok()
+        .filter(|t| (now - 15_000..=now).contains(t))
+        .unwrap_or(now)
 }
 
 impl Drop for Watcher {

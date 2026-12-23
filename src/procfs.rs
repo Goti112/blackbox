@@ -28,6 +28,9 @@ pub fn stat(pid: u32) -> Option<Stat> {
     let n = |i: usize| f.get(i).and_then(|x| x.parse::<i64>().ok());
     static PAGE_KB: OnceLock<i64> = OnceLock::new();
     let page = *PAGE_KB.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) } / 1024);
+    if matches!(f.first(), Some(&"Z" | &"X")) {
+        return None; // zombi: ya terminó, solo falta que su padre lo recoja
+    }
     Some(Stat {
         comm: s[a + 1..b].to_string(),
         ppid: n(1)? as u32,

@@ -16,6 +16,7 @@ BASE = Path("/var/tmp/bbx-bench")
 PY = sys.executable
 A = "orders billing search media notify ledger catalog session report geo pricing stock mail chat audit feed asset token voucher quote".split()
 B = "api worker svc daemon proxy sync hub gate relay core".split()
+KEPT = []
 _lock = threading.Lock()
 _ports = iter(range(21000, 32000))
 _ids = iter(range(10**9))
@@ -36,6 +37,7 @@ class Env:
         self.etc = Path("/etc/bbx-bench") / self.name
         self.procs = []
         self.mnt = None
+        self.keep = False  # dejar vivo hasta después de preguntar
 
     def word(self):
         while True:
@@ -111,7 +113,10 @@ def cfg(p): return dict(l.strip().split("=", 1) for l in open(p) if "=" in l)
         p.wait(timeout)
         return time.time()
 
-    def close(self):
+    def close(self, force=False):
+        if self.keep and not force:
+            KEPT.append(self)
+            return
         for p in self.procs:
             try:
                 os.killpg(p.pid, signal.SIGKILL)
@@ -156,14 +161,14 @@ def disk_backup(e):
 
 def disk_runaway_log(e):
     m, other = e.disk(), e.word()
-    p = e.start(e.app(WRITER.format(path=str(m / "q"), chunk=512, dt=0.05)))
+    p = e.start(e.app(WRITER.format(path=str(m / "q"), chunk=4096, dt=0.05)))
     e.nap()
     e.start(e.app(f"""
 f = open({str(m / 'trace.out')!r}, "ab", buffering=0)
 while True:
-    try: f.write(b"debug " * 100000)
+    try: f.write(b"debug " * 5000)
     except OSError: time.sleep(1)
-    time.sleep(0.02)
+    time.sleep(0.002)
 """, other))
     return expect(e.name, e.wait_end(p), "disk_full", other)
 
@@ -405,6 +410,7 @@ def silent_exit_old_config(e):
 
 
 def healthy(e):
+    e.keep = True
     e.start(e.app(STEADY))
     e.nap(2, 3)
     return expect(e.name, time.time(), "none")
@@ -494,6 +500,7 @@ def main():
         p.write_text(LAUNCH)
         p.chmod(0o755)
     if a.set == "reserva":
+        sys.modules['run'] = sys.modules['__main__']
         import reserva
         pool = reserva.RESERVA
     else:
@@ -538,6 +545,8 @@ def main():
         rss = next(l for l in Path(f"/proc/{bb.pid}/status").read_text().splitlines() if "VmRSS" in l).split()[1]
         bb.send_signal(signal.SIGTERM)
         bb.wait()
+        for e in KEPT:
+            e.close(force=True)
 
     # Se pregunta al final, con toda la grabación mezclada.
     stats = collections.defaultdict(lambda: [0, 0])

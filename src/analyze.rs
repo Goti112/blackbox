@@ -77,11 +77,17 @@ pub fn label(p: &Proc) -> String {
     if a.first().is_some_and(|x| is_interp(x)) {
         if a.get(1).is_some_and(|x| *x == "-c") {
             // sh -c 'orden larga': la primera palabra que diga algo.
-            return a[2..].iter().find(|x| x.len() > 2 && !x.contains('=') && !matches!(**x, "exec" | "cd" | "test" | "command" | "&&"))
+            return a[2..].iter().find(|x| x.len() > 2 && !x.contains('=') && !x.starts_with('-') && !is_interp(x) && !matches!(**x, "exec" | "cd" | "test" | "command" | "&&"))
                 .map_or_else(|| p.comm.clone(), |x| base(x.trim_matches(|c| c == '"' || c == '\'' || c == ';')).to_string());
         }
         if let Some(s) = a[1..].iter().find(|x| !x.starts_with('-') && !is_interp(x) && !x.contains('=')) {
             return base(s).to_string();
+        }
+    }
+    // El kernel corta los nombres a 15 letras.
+    if p.comm.len() == 15 {
+        if let Some(b) = a.first().map(|x| base(x)).filter(|b| b.starts_with(&p.comm)) {
+            return b.to_string();
         }
     }
     p.comm.clone()
@@ -198,9 +204,12 @@ impl<'a> Ctx<'a> {
     // ───────────── orígenes ─────────────
 
     /// El trabajo completo al que pertenece un proceso: del `dd` al `backup.sh`.
-    fn job(&self, pid: u32, t: i64) -> Option<&Life> {
-        let chain = self.w.ancestors(pid, t);
-        let mut best = *chain.first()?;
+    fn job(&self, pid: u32, t: i64) -> Option<&Life> { self.job_of(self.w.get(pid, t)?, t) }
+
+    fn job_of<'b>(&'b self, first: &'b Life, t: i64) -> Option<&'b Life> {
+        let mut chain = vec![first];
+        chain.extend(self.w.ancestors(first.p.ppid, t));
+        let mut best = first;
         for l in &chain[1..] {
             let login_shell = SHELLS.contains(&l.p.comm.trim_start_matches('-')) && l.p.cmd.split(' ').count() == 1;
             if BOUNDARY.contains(&l.p.comm.as_str()) || login_shell || l.p.comm == "blackbox" {
@@ -268,7 +277,10 @@ impl<'a> Ctx<'a> {
                     (f, i) = (f.min(a), i.min(b));
                 }
             }
-            (f < 0.01 || i < 0.005).then(|| (f.min(i), m, i < 0.005 && f >= 0.01))
+            // ext4 se guarda hasta 16 MB que cuentan como libres y no se pueden usar.
+            let avail = self.d.at(&format!("fs.{m}.avail"), t + 2000).or_else(|| self.d.at(&format!("fs.{m}.avail"), t)).unwrap_or(i64::MAX);
+            let full = f < 0.01 || (f < 0.03 && avail < 20 << 20);
+            (full || i < 0.005).then(|| (f.min(i), m, i < 0.005 && !full))
         }).collect();
         c.sort_by(|a, b| a.0.total_cmp(&b.0));
         if let Some(p) = prefer {
@@ -291,8 +303,8 @@ impl<'a> Ctx<'a> {
         let Some(s) = self.d.series.get(&key) else { return String::new() };
         let i = s.partition_point(|p| p.0 <= t + 4000);
         // Momento en que se llenó.
-        let lim = total / if inodes { 200 } else { 100 };
         let mut f = i.saturating_sub(1);
+        let lim = (total / if inodes { 200 } else { 100 }).max(s.get(f).map_or(0, |p| p.1 + p.1 / 5 + 1));
         while f > 0 && s[f - 1].1 < lim && s[f - 1].1 != GONE {
             f -= 1;
         }
@@ -349,7 +361,16 @@ impl<'a> Ctx<'a> {
             Kind::Err { errno: 28, arg, .. } if fam.contains(&e.pid) && arg.starts_with('/') => self.mount_of(arg),
             _ => None,
         });
-        let full = self.full_mount(t, own.as_deref());
+        let mut full = self.full_mount(t, own.as_deref());
+        // Si el kernel dijo en qué disco, no hay nada que deducir.
+        if let Some(Kind::Err { arg, .. }) = hit.map(|e| &e.k) {
+            if let Some(m) = self.mount_of(arg).filter(|_| arg.starts_with('/')) {
+                if full.as_ref().is_none_or(|f| f.0 != m) {
+                    let inodes = [0, 2000, -2000].iter().filter_map(|dt| self.disk_level(&m, t + dt)).any(|(_, i)| i < 0.005);
+                    full = Some((m, inodes));
+                }
+            }
+        }
         let (score, mut steps) = match (hit, said, &full) {
             (Some(e), _, _) => {
                 let Kind::Err { errno, call, count, .. } = &e.k else { return };
@@ -422,7 +443,11 @@ impl<'a> Ctx<'a> {
             else { tr!("el kernel mata a {v} ({r}) porque no queda memoria", "the kernel kills {v} ({r}) because memory ran out") }
         } }];
         // ¿Quién creció? La víctima no tiene por qué ser la culpable.
-        let mut use_by: Vec<(i64, i64, &Life)> = self.w.alive(oom.t - 1).filter(|x| !cgroup || x.p.pid == victim.p.pid || (!victim.p.unit.is_empty() && x.p.unit == victim.p.unit)).map(|x| {
+        // Con límite de cgroup solo cuentan los de dentro: la víctima, quien pidió la
+        // memoria que ya no había y sus compañeros de unidad.
+        let by = around.iter().find_map(|e| match &e.k { Kind::Oom { by, .. } if e.pid == victim.p.pid => Some(*by), _ => None }).unwrap_or(0);
+        let inside = |x: &Life| x.p.pid == victim.p.pid || x.p.pid == by || (!victim.p.unit.is_empty() && x.p.unit == victim.p.unit);
+        let mut use_by: Vec<(i64, i64, &Life)> = self.w.alive(oom.t - 1).filter(|x| !cgroup || inside(x)).map(|x| {
             let now = self.rss(x.p.pid, oom.t);
             let before = [10 * MIN, 2 * MIN].iter().map(|d| if x.p.start > oom.t - d { 0 } else { self.rss(x.p.pid, oom.t - d) }).min().unwrap_or(0);
             (now - before, now, x)
@@ -527,7 +552,7 @@ impl<'a> Ctx<'a> {
                 return;
             }
         }
-        let sender = self.job(*from, e.t);
+        let sender = self.w.get_as(*from, e.t, from_comm).and_then(|l| self.job_of(l, e.t));
         let culprit = sender.map_or_else(|| from_comm.clone(), |s| label(&s.p));
         let user = sender.map_or_else(String::new, |s| who(Some(s.p.login.unwrap_or(s.p.uid))));
         if let Some(s) = sender {
@@ -574,7 +599,7 @@ impl<'a> Ctx<'a> {
             // Muchos programas prueban un puerto y pasan al siguiente: si no murió enseguida, es dudoso.
             let soon = t - e.t < 15_000;
             let by = if culprit.is_empty() { String::new() } else { tr!(": lo tiene {culprit}", ": held by {culprit}") };
-            out.push(Finding { cause: "port_conflict", score: if in_use.is_some() || soon { 0.95 } else { 0.5 }, title: tr!("puerto {ps} ocupado{by}", "port {ps} already in use{by}"), culprit, steps });
+            out.push(Finding { cause: "port_conflict", score: if in_use.is_some() || soon { 0.95 } else { 0.35 }, title: tr!("puerto {ps} ocupado{by}", "port {ps} already in use{by}"), culprit, steps });
         }
 
         // Descriptores de archivo
@@ -721,7 +746,14 @@ impl<'a> Ctx<'a> {
             .filter(|x| x.end.unwrap_or(i64::MAX) - x.p.start > 20_000 || x.end.is_some_and(|_| !x.failed() || x.sig == 15) || (x.end.unwrap_or(0) - x.p.start) > 2 * (t - l.p.start).max(1000))
             .map(|x| x.p.start).max();
         let mut best: Option<(f32, &Event)> = None;
-        for e in self.events(t - 7 * DAY, t + 500) {
+        // De cada archivo cuenta cómo quedó: el último cambio tapa a los anteriores.
+        let mut done = HashSet::new();
+        for e in self.events(t - 7 * DAY, t + 500).iter().rev() {
+            if let Kind::File { path, .. } = &e.k {
+                if !fam.contains(&e.pid) && !done.insert(path) {
+                    continue;
+                }
+            }
             if !matches!(e.k, Kind::File { .. }) || fam.contains(&e.pid) {
                 continue;
             }
@@ -740,7 +772,7 @@ impl<'a> Ctx<'a> {
             if !by_itself {
                 s *= 0.2;
             }
-            if best.is_none_or(|b| s >= b.0) {
+            if best.is_none_or(|b| s > b.0) {
                 best = Some((s, e));
             }
         }
@@ -1104,7 +1136,10 @@ mod tests {
         assert_eq!(label(&p("bash", "/bin/bash /opt/backup.sh -v")), "backup.sh");
         assert_eq!(label(&p("python3", "python3 -u /srv/app.py")), "app.py");
         assert_eq!(label(&p("sh", "/bin/sh -c /opt/limpia.sh >/dev/null")), "limpia.sh");
+        assert_eq!(label(&p("sh", "/bin/sh -c /usr/bin/python3 -u /opt/x.py 2>&1 | head")), "x.py");
         assert_eq!(label(&p("nginx", "nginx: master process")), "nginx");
+        assert_eq!(label(&p("voucherdaemon99", "/usr/local/bin/python3 /a/voucherdaemon997")), "voucherdaemon997");
+        assert_eq!(label(&p("systemd-network", "/usr/lib/systemd/systemd-networkd")), "systemd-networkd");
         assert!(matches(&p("bash", "bash /opt/backup.sh"), "backup") == 3);
         assert!(matches(&p("vim", "vim /etc/nginx/nginx.conf"), "nginx") == 0, "editar su config no es ser nginx");
         assert!(mentions("error in app.conf:3", "app.conf") && !mentions("myapp.conf", "app.conf"));
