@@ -1,0 +1,1162 @@
+//! De los hechos a la causa.
+//!
+//! 1. Se localiza el síntoma: qué murió o empezó a fallar, y cuándo.
+//! 2. Cada regla propone una causa con su puntuación y sus pruebas.
+//! 3. La causa se sigue hacia atrás: quién llenó el disco, quién lanzó ese
+//!    proceso, quién cambió ese cron.
+//!
+//! La puntuación depende de lo directa que sea la prueba (el kernel devolvió
+//! ENOSPC a este proceso), no de que dos cosas pasaran cerca en el tiempo.
+use crate::model::*;
+use crate::store::Data;
+use crate::tr;
+use crate::util::*;
+use crate::world::{listeners_at, Life, World};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct Step { pub t: i64, pub text: String }
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, PartialOrd)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence { Low, Medium, High }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Finding {
+    /// Identificador estable: `disk_full`, `oom`, `killed`…
+    pub cause: &'static str,
+    pub score: f32,
+    pub title: String,
+    /// Proceso, archivo o destino responsable.
+    pub culprit: String,
+    pub steps: Vec<Step>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Symptom { pub t: i64, pub pid: u32, pub name: String, pub text: String, pub kind: &'static str }
+
+#[derive(Debug, Serialize)]
+pub struct Report {
+    pub symptom: Option<Symptom>,
+    pub confidence: Option<Confidence>,
+    pub best: Option<Finding>,
+    pub others: Vec<Finding>,
+    pub context: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+pub struct Ctx<'a> { pub d: &'a Data, pub w: World }
+
+const MIN: i64 = 60_000;
+const DAY: i64 = 86_400_000;
+const SHELLS: [&str; 6] = ["sh", "bash", "dash", "zsh", "fish", "ksh"];
+const INTERP: [&str; 16] = ["sh", "bash", "dash", "zsh", "python", "python3", "node", "ruby", "perl", "php", "java", "env", "deno", "bun", "uv", "nohup"];
+/// Fronteras: por encima está la infraestructura, no el trabajo.
+const BOUNDARY: [&str; 18] = ["systemd", "init", "cron", "crond", "sshd", "sshd-session", "login", "tmux: server", "tmux", "screen", "containerd-shim", "containerd-shim-runc-v2", "conmon", "supervisord", "runsvdir", "atd", "anacron", "sudo"];
+
+/// Métricas que necesita el análisis; el resto no se lee.
+pub fn wants(n: &str) -> bool {
+    n == "tick" || n.starts_with("fs.") || n.starts_with("mem.") || n.starts_with("swap.") || n.starts_with("cpu.")
+        || n.starts_with("psi.") || (n.starts_with("p.") && !n.ends_with(".threads")) || n.starts_with("files.") || n == "load"
+}
+
+fn base(p: &str) -> &str { p.trim_end_matches('/').rsplit('/').next().unwrap_or(p) }
+fn stem(p: &str) -> &str {
+    let b = base(p);
+    b.split_once('.').map_or(b, |(a, _)| if a.is_empty() { b } else { a })
+}
+fn is_interp(a: &str) -> bool {
+    let b = base(a).trim_start_matches('-');
+    INTERP.contains(&b) || b.starts_with("python3.")
+}
+
+/// Nombre que reconocería una persona: `backup.sh`, no `bash`.
+pub fn label(p: &Proc) -> String {
+    let a: Vec<&str> = p.cmd.split(' ').filter(|x| !x.is_empty()).collect();
+    if a.first().is_some_and(|x| is_interp(x)) {
+        if a.get(1).is_some_and(|x| *x == "-c") {
+            // sh -c 'orden larga': la primera palabra que diga algo.
+            return a[2..].iter().find(|x| x.len() > 2 && !x.contains('=') && !matches!(**x, "exec" | "cd" | "test" | "command" | "&&"))
+                .map_or_else(|| p.comm.clone(), |x| base(x.trim_matches(|c| c == '"' || c == '\'' || c == ';')).to_string());
+        }
+        if let Some(s) = a[1..].iter().find(|x| !x.starts_with('-') && !is_interp(x) && !x.contains('=')) {
+            return base(s).to_string();
+        }
+    }
+    p.comm.clone()
+}
+
+fn unit_stem(u: &str) -> &str { u.trim_end_matches(".service") }
+
+/// Cuánto se parece el proceso a lo que pide el usuario: 0 nada, 3 exacto.
+fn matches(p: &Proc, target: &str) -> u8 {
+    let t = target.trim_end_matches(".service").to_ascii_lowercase();
+    let eq = |x: &str| { let x = x.to_ascii_lowercase(); x == t || stem(&x) == t };
+    if p.pid.to_string() == t || (!p.unit.is_empty() && (eq(unit_stem(&p.unit)) || eq(p.unit.trim_start_matches("docker:")))) {
+        return 3;
+    }
+    let first = p.cmd.split(' ').next().unwrap_or("");
+    if eq(&p.comm) || eq(&label(p)) || (!is_interp(first) && eq(base(first).trim_end_matches(':'))) {
+        return 3;
+    }
+    if t.len() >= 3 && (p.comm.to_ascii_lowercase().contains(&t) || label(p).to_ascii_lowercase().contains(&t) || p.unit.to_ascii_lowercase().contains(&t)) {
+        return 2;
+    }
+    0
+}
+
+/// `needle` aparece en `hay` como palabra, no dentro de otra.
+fn mentions(hay: &str, needle: &str) -> bool {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    needle.len() >= 3 && hay.match_indices(needle).any(|(i, _)| {
+        !word(hay[..i].chars().next_back()) && !word(hay[i + needle.len()..].chars().next())
+    })
+}
+
+fn errno_name(e: i32) -> &'static str {
+    match e { 1 => "EPERM", 2 => "ENOENT", 5 => "EIO", 11 => "EAGAIN", 12 => "ENOMEM", 13 => "EACCES", 23 => "ENFILE", 24 => "EMFILE", 28 => "ENOSPC", 30 => "EROFS", 98 => "EADDRINUSE", 122 => "EDQUOT", _ => "error" }
+}
+
+fn who(user: Option<u32>) -> String { user.map_or_else(String::new, |u| tr!(" por {}", " by {}", user_name(u))) }
+
+fn file_text(e: &Event) -> String {
+    let Kind::File { path, op, by, user, diff } = &e.k else { return String::new() };
+    let what = match op {
+        FileOp::Write => tr!("modificado", "modified"),
+        FileOp::Create => tr!("creado", "created"),
+        FileOp::Delete => tr!("borrado", "deleted"),
+        FileOp::Rename => tr!("renombrado", "renamed"),
+        FileOp::Attr => tr!("cambio de permisos", "permissions changed"),
+    };
+    let mut s = format!("{path} {what}{}", who(*user));
+    if !by.is_empty() {
+        s += &format!(" ({})", clip(by, 90));
+    }
+    for l in diff.lines().take(6) {
+        s += &format!("\n    {l}");
+    }
+    s
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(d: &'a Data) -> Ctx<'a> { Ctx { d, w: World::build(d) } }
+
+    fn events(&self, a: i64, b: i64) -> &'a [Event] {
+        let e = &self.d.events;
+        let i = e.partition_point(|e| e.t < a);
+        let j = e.partition_point(|e| e.t <= b);
+        &e[i.min(j)..j]
+    }
+
+    /// PID, hijos y compañeros de unidad: el error puede sufrirlo un worker.
+    fn family(&self, l: &Life, t: i64) -> HashSet<u32> {
+        let mut set = HashSet::from([l.p.pid]);
+        let live: Vec<&Life> = self.w.lives.iter().filter(|x| x.p.start <= t && x.end.is_none_or(|e| e >= l.p.start)).collect();
+        for _ in 0..4 {
+            let n = set.len();
+            for x in &live {
+                if set.contains(&x.p.ppid) || (l.p.unit.ends_with(".service") && x.p.unit == l.p.unit) {
+                    set.insert(x.p.pid);
+                }
+            }
+            if set.len() == n {
+                break;
+            }
+        }
+        set.remove(&1);
+        set.remove(&0);
+        set
+    }
+
+    fn names(&self, l: &Life) -> Vec<String> {
+        let mut v = vec![stem(&label(&l.p)).to_string(), l.p.comm.clone()];
+        if l.p.unit.ends_with(".service") {
+            v.push(unit_stem(&l.p.unit).to_string());
+        } else if let Some(c) = l.p.unit.strip_prefix("docker:") {
+            v.push(c.to_string());
+        }
+        v.retain(|n| n.len() >= 3 && !is_interp(n));
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    fn logs_of(&self, l: &Life, fam: &HashSet<u32>, a: i64, b: i64) -> Vec<&'a Event> {
+        let names = self.names(l);
+        self.events(a, b).iter().filter(|e| match &e.k {
+            Kind::Log { src, msg, .. } => {
+                fam.contains(&e.pid) && e.pid != 0
+                    || (!l.p.unit.is_empty() && *src == l.p.unit)
+                    || (src.starts_with('/') && names.iter().any(|n| mentions(src, n)))
+                    || (matches!(src.as_str(), "kernel" | "systemd") || src.starts_with("/var/log/")) && names.iter().any(|n| mentions(msg, n))
+            }
+            _ => false,
+        }).collect()
+    }
+
+    // ───────────── orígenes ─────────────
+
+    /// El trabajo completo al que pertenece un proceso: del `dd` al `backup.sh`.
+    fn job(&self, pid: u32, t: i64) -> Option<&Life> {
+        let chain = self.w.ancestors(pid, t);
+        let mut best = *chain.first()?;
+        for l in &chain[1..] {
+            let login_shell = SHELLS.contains(&l.p.comm.trim_start_matches('-')) && l.p.cmd.split(' ').count() == 1;
+            if BOUNDARY.contains(&l.p.comm.as_str()) || login_shell || l.p.comm == "blackbox" {
+                break;
+            }
+            // Un `sh -c` de cron no añade nada al script que lanza.
+            let wrapper = SHELLS.contains(&l.p.comm.as_str()) && l.p.cmd.contains(" -c ") && !SHELLS.contains(&best.p.comm.as_str()) && label(&l.p) == label(&best.p);
+            if !wrapper {
+                best = l;
+            }
+        }
+        Some(best)
+    }
+
+    /// Quién lanzó ese trabajo y qué cambio reciente lo explica.
+    fn origin(&self, l: &Life, steps: &mut Vec<Step>) -> Option<&'a Event> {
+        let chain = self.w.ancestors(l.p.pid, l.p.start.max(l.t_seen));
+        let up = |names: &[&str]| chain.iter().any(|a| names.contains(&a.p.comm.as_str()));
+        let user = user_name(l.p.login.unwrap_or(l.p.uid));
+        let cmd = clip(&l.p.cmd, 100);
+        steps.push(Step { t: l.p.start, text: if up(&["cron", "crond", "anacron"]) {
+            tr!("«{cmd}» lanzado por cron (usuario {user})", "“{cmd}” started by cron (user {user})")
+        } else if up(&["sshd", "sshd-session"]) {
+            tr!("«{cmd}» lanzado por {user} en una sesión SSH", "“{cmd}” started by {user} over SSH")
+        } else if l.p.unit.ends_with(".service") {
+            let u = &l.p.unit;
+            tr!("«{cmd}» arranca (servicio {u})", "“{cmd}” starts (service {u})")
+        } else {
+            tr!("«{cmd}» arranca (usuario {user})", "“{cmd}” starts (user {user})")
+        } });
+        // Cambios en el propio script o en el cron que lo llama.
+        let lab = label(&l.p);
+        let own = |path: &str| l.p.cmd.split(' ').any(|a| a == path) || (base(path) == lab && !SHELLS.contains(&lab.as_str()));
+        let ev = self.events(l.p.start - 7 * DAY, l.p.start + 1000).iter().rev().find(|e| match &e.k {
+            Kind::File { path, op, diff, .. } => *op != FileOp::Delete && (own(path)
+                || ((path.contains("cron") || path.ends_with(".timer") || path.ends_with(".service")) && (mentions(diff, &lab) || mentions(diff, stem(&lab)) || (!l.p.unit.is_empty() && stem(path) == unit_stem(&l.p.unit))))),
+            _ => false,
+        });
+        if let Some(e) = ev {
+            steps.push(Step { t: e.t, text: file_text(e) });
+        }
+        ev
+    }
+
+    // ───────────── disco ─────────────
+
+    fn disk_level(&self, m: &str, t: i64) -> Option<(f64, f64)> {
+        let g = |k: &str| self.d.at(&format!("fs.{m}.{k}"), t).map(|v| v as f64);
+        let free = g("avail")? / g("total")?.max(1.0);
+        let ifree = g("ifree").zip(g("inodes")).map_or(1.0, |(f, n)| f / n.max(1.0));
+        Some((free, ifree))
+    }
+
+    fn mounts(&self) -> Vec<String> {
+        self.d.series.keys().filter_map(|k| Some(k.strip_prefix("fs.")?.strip_suffix(".avail")?.to_string())).collect()
+    }
+
+    /// Montaje sin sitio cerca de `t`, y si lo agotado son los inodos.
+    fn full_mount(&self, t: i64, prefer: Option<&str>) -> Option<(String, bool)> {
+        let mut c: Vec<(f64, String, bool)> = self.mounts().into_iter().filter_map(|m| {
+            // Pudo llenarse y vaciarse entre dos muestras: mirar alrededor.
+            let (mut f, mut i) = (1.0f64, 1.0f64);
+            for dt in [-10_000, -5000, -2000, 0, 2000, 4000] {
+                if let Some((a, b)) = self.disk_level(&m, t + dt) {
+                    (f, i) = (f.min(a), i.min(b));
+                }
+            }
+            (f < 0.01 || i < 0.005).then(|| (f.min(i), m, i < 0.005 && f >= 0.01))
+        }).collect();
+        c.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some(p) = prefer {
+            if let Some(x) = c.iter().find(|x| x.1 == p) {
+                return Some((x.1.clone(), x.2));
+            }
+        }
+        c.into_iter().next().map(|x| (x.1, x.2))
+    }
+
+    /// Montaje en el que vive una ruta.
+    fn mount_of(&self, path: &str) -> Option<String> {
+        self.mounts().into_iter().filter(|m| m == "/" || path == m || path.starts_with(&format!("{m}/"))).max_by_key(String::len)
+    }
+
+    /// Quién llenó el disco: suma lo escrito desde que empezó la caída.
+    fn disk_culprit(&self, m: &str, t: i64, inodes: bool, steps: &mut Vec<Step>) -> String {
+        let key = format!("fs.{m}.{}", if inodes { "ifree" } else { "avail" });
+        let total = self.d.at(&format!("fs.{m}.{}", if inodes { "inodes" } else { "total" }), t).unwrap_or(1).max(1);
+        let Some(s) = self.d.series.get(&key) else { return String::new() };
+        let i = s.partition_point(|p| p.0 <= t + 4000);
+        // Momento en que se llenó.
+        let lim = total / if inodes { 200 } else { 100 };
+        let mut f = i.saturating_sub(1);
+        while f > 0 && s[f - 1].1 < lim && s[f - 1].1 != GONE {
+            f -= 1;
+        }
+        let full_t = s.get(f).filter(|p| p.1 < lim).map_or(t, |p| p.0).min(t);
+        let mut start = (full_t, s.get(f).map_or(0, |p| p.1));
+        for p in s[..f].iter().rev() {
+            if p.1 == GONE || full_t - p.0 > DAY {
+                break;
+            }
+            if p.1 > start.1 + total / 500 {
+                start = *p;
+            } else if start.0 - p.0 > 30 * MIN {
+                break;
+            }
+        }
+        steps.push(Step { t: full_t, text: if inodes { tr!("{m} se queda sin inodos", "{m} runs out of inodes") } else { tr!("{m} se queda sin espacio", "{m} runs out of space") } });
+        struct G<'b> { n: u64, life: &'b Life, file: String, first: i64 }
+        let mut by: HashMap<String, G> = HashMap::new();
+        for e in self.events(start.0 - 5000, t + 4000) {
+            let Kind::Write { mount, bytes, creates, file, .. } = &e.k else { continue };
+            if !mount.is_empty() && mount != m {
+                continue;
+            }
+            let Some(l) = self.job(e.pid, e.t) else { continue };
+            let k = if l.p.unit.ends_with(".service") && !l.p.unit.starts_with("cron") { l.p.unit.clone() } else { format!("{} {}", l.p.pid, l.p.start) };
+            let g = by.entry(k).or_insert(G { n: 0, life: l, file: String::new(), first: e.t });
+            g.n += if inodes { *creates as u64 } else { *bytes };
+            if !file.is_empty() {
+                g.file.clone_from(file);
+            }
+        }
+        let sum: u64 = by.values().map(|g| g.n).sum();
+        let Some(g) = by.into_values().max_by_key(|g| g.n).filter(|g| g.n > 0 && g.n * 3 >= sum) else {
+            return String::new();
+        };
+        let (name, file) = (label(&g.life.p), if g.file.is_empty() { String::new() } else { tr!(" en {}", " to {}", g.file) });
+        let pct = g.n * 100 / sum.max(1);
+        steps.push(Step { t: g.first, text: if inodes {
+            tr!("{name} crea {} archivos{file} ({pct} % de los nuevos)", "{name} creates {} files{file} ({pct}% of new ones)", g.n)
+        } else {
+            let b = fmt_bytes(g.n as i64);
+            tr!("{name} escribe {b}{file} ({pct} % de lo escrito en ese disco)", "{name} writes {b}{file} ({pct}% of writes to that disk)")
+        } });
+        self.origin(g.life, steps);
+        if g.file.is_empty() { name } else { format!("{name} → {}", g.file) }
+    }
+
+    fn rule_disk(&self, l: &Life, fam: &HashSet<u32>, t: i64, logs: &[&Event], out: &mut Vec<Finding>) {
+        let hit = self.events(t - 2 * MIN, t + 1000).iter().rev().find(|e| fam.contains(&e.pid) && matches!(e.k, Kind::Err { errno: 28 | 122, .. }));
+        let said = logs.iter().find(|e| matches!(&e.k, Kind::Log { msg, .. } if { let m = msg.to_ascii_lowercase(); m.contains("no space left") || m.contains("disk full") || m.contains("enospc") || m.contains("quota exceeded") }));
+        // ¿En qué disco escribe normalmente?
+        let own = self.events(l.p.start, t + 4000).iter().rev().find_map(|e| match &e.k {
+            Kind::Write { mount, .. } if fam.contains(&e.pid) && !mount.is_empty() => Some(mount.clone()),
+            Kind::Err { errno: 28, arg, .. } if fam.contains(&e.pid) && arg.starts_with('/') => self.mount_of(arg),
+            _ => None,
+        });
+        let full = self.full_mount(t, own.as_deref());
+        let (score, mut steps) = match (hit, said, &full) {
+            (Some(e), _, _) => {
+                let Kind::Err { errno, call, count, .. } = &e.k else { return };
+                let n = if *count > 1 { format!(" ×{count}") } else { String::new() };
+                let name = label(&l.p);
+                (0.96, vec![Step { t: e.t, text: tr!("{name} no puede escribir: el kernel devuelve {} en {call}{n}", "{name} cannot write: the kernel returns {} on {call}{n}", errno_name(*errno)) }])
+            }
+            (None, Some(e), Some(_)) => (0.92, vec![self.log_step(e)]),
+            (None, Some(e), None) => (0.7, vec![self.log_step(e)]),
+            (None, None, Some(_)) => (0.42, vec![]),
+            _ => return,
+        };
+        let quota = hit.is_some_and(|e| matches!(e.k, Kind::Err { errno: 122, .. }));
+        match full {
+            Some((m, inodes)) if !quota => {
+                let culprit = self.disk_culprit(&m, t, inodes, &mut steps);
+                let by = if culprit.is_empty() { String::new() } else { tr!(": lo llenó {culprit}", ": filled by {culprit}") };
+                out.push(Finding {
+                    cause: if inodes { "inodes_full" } else { "disk_full" },
+                    score,
+                    title: if inodes { tr!("{m} sin inodos{by}", "{m} out of inodes{by}") } else { tr!("disco lleno en {m}{by}", "disk full on {m}{by}") },
+                    culprit: if culprit.is_empty() { m } else { culprit },
+                    steps,
+                });
+            }
+            _ => {
+                let inotify = hit.is_some_and(|e| matches!(&e.k, Kind::Err { call, .. } if call == "inotify"));
+                out.push(Finding {
+                    cause: if quota { "quota" } else if inotify { "inotify_limit" } else { "disk_full" },
+                    score: if quota || inotify { 0.9 } else { 0.62 },
+                    title: if quota { tr!("cuota de disco agotada", "disk quota exceeded") }
+                        else if inotify { tr!("límite de inotify agotado (fs.inotify.max_user_watches), no el disco", "inotify limit reached (fs.inotify.max_user_watches), not the disk") }
+                        else { tr!("se quedó sin espacio, pero ningún disco vigilado aparece lleno", "ran out of space, but no monitored disk looks full") },
+                    culprit: String::new(),
+                    steps,
+                });
+            }
+        }
+    }
+
+    // ───────────── memoria ─────────────
+
+    fn rss(&self, pid: u32, t: i64) -> i64 { self.d.at(&format!("p.{pid}.rss"), t).unwrap_or(0) }
+
+    fn rule_oom(&self, l: &Life, fam: &HashSet<u32>, t: i64, logs: &[&Event], out: &mut Vec<Finding>) {
+        let around = self.events(t - 10_000, t + 3000);
+        let oom = around.iter().find(|e| match &e.k {
+            Kind::Oom { .. } => fam.contains(&e.pid),
+            Kind::Log { src, msg, .. } => src == "kernel" && oom_pid(msg).is_some_and(|p| fam.contains(&p)),
+            _ => false,
+        });
+        let Some(oom) = oom else {
+            // Sin OOM killer, pero el programa se queja de que no hay memoria.
+            let err = around.iter().find(|e| fam.contains(&e.pid) && matches!(e.k, Kind::Err { errno: 12, .. }));
+            let said = logs.iter().find(|e| matches!(&e.k, Kind::Log { msg, .. } if { let m = msg.to_ascii_lowercase(); ["out of memory", "cannot allocate memory", "memoryerror", "outofmemoryerror", "heap out of memory", "bad_alloc"].iter().any(|x| m.contains(x)) }));
+            if let Some(e) = said.copied().or(err) {
+                let name = label(&l.p);
+                let step = if let Kind::Err { call, .. } = &e.k { Step { t: e.t, text: tr!("el kernel niega memoria a {name} (ENOMEM en {call})", "the kernel denies memory to {name} (ENOMEM on {call})") } } else { self.log_step(e) };
+                let mut steps = vec![step];
+                self.growth_step(l.p.pid, t, &mut steps);
+                out.push(Finding { cause: "memory_limit", score: if said.is_some() { 0.9 } else { 0.72 }, title: tr!("{name} se quedó sin memoria (límite propio, no del sistema)", "{name} ran out of memory (its own limit, not the system's)"), culprit: name, steps });
+            }
+            return;
+        };
+        let cgroup = around.iter().any(|e| matches!(&e.k, Kind::Log { src, msg, .. } if src == "kernel" && (msg.contains("CONSTRAINT_MEMCG") || msg.contains("Memory cgroup out of memory"))));
+        let victim = self.w.get(oom_target(oom), oom.t).unwrap_or(l);
+        let mut steps = vec![Step { t: oom.t, text: {
+            let (v, r) = (label(&victim.p), fmt_bytes(self.rss(victim.p.pid, oom.t)));
+            if cgroup { tr!("el kernel mata a {v} ({r}) por superar el límite de memoria de su cgroup", "the kernel kills {v} ({r}) for exceeding its cgroup memory limit") }
+            else { tr!("el kernel mata a {v} ({r}) porque no queda memoria", "the kernel kills {v} ({r}) because memory ran out") }
+        } }];
+        // ¿Quién creció? La víctima no tiene por qué ser la culpable.
+        let mut use_by: Vec<(i64, i64, &Life)> = self.w.alive(oom.t - 1).filter(|x| !cgroup || x.p.pid == victim.p.pid || (!victim.p.unit.is_empty() && x.p.unit == victim.p.unit)).map(|x| {
+            let now = self.rss(x.p.pid, oom.t);
+            let before = [10 * MIN, 2 * MIN].iter().map(|d| if x.p.start > oom.t - d { 0 } else { self.rss(x.p.pid, oom.t - d) }).min().unwrap_or(0);
+            (now - before, now, x)
+        }).collect();
+        use_by.sort_by_key(|x| std::cmp::Reverse((x.0, x.1)));
+        // Muchos procesos medianos del mismo programa también cuentan.
+        let mut groups: BTreeMap<String, (i64, usize)> = BTreeMap::new();
+        for (g, _, x) in &use_by {
+            let e = groups.entry(label(&x.p)).or_default();
+            *e = (e.0 + g.max(&0), e.1 + 1);
+        }
+        let top = use_by.first().map(|x| x.2).unwrap_or(victim);
+        let top = groups.iter().max_by_key(|g| g.1.0).and_then(|(n, _)| use_by.iter().find(|x| label(&x.2.p) == *n)).map_or(top, |x| x.2);
+        let (name, vname) = (label(&top.p), label(&victim.p));
+        let (sum, count) = groups.get(&name).copied().unwrap_or_default();
+        if count > 1 {
+            let s = fmt_bytes(sum);
+            steps.push(Step { t: top.p.start.max(oom.t - 10 * MIN), text: tr!("{count} procesos {name} crecen {s} en total", "{count} {name} processes grow by {s} in total") });
+        } else {
+            self.growth_step(top.p.pid, oom.t, &mut steps);
+        }
+        if top.p.pid != victim.p.pid || top.p.start > oom.t - 60 * MIN {
+            self.origin(top, &mut steps);
+        }
+        out.push(Finding {
+            cause: "oom",
+            score: 0.97,
+            title: if name == vname {
+                if cgroup { tr!("{name} superó su límite de memoria y el kernel lo mató", "{name} exceeded its memory limit and the kernel killed it") }
+                else { tr!("{name} agotó la memoria y el kernel lo mató", "{name} exhausted memory and the kernel killed it") }
+            } else { tr!("{name} agotó la memoria; el kernel mató a {vname}, que no era el culpable", "{name} exhausted memory; the kernel killed {vname}, which was not to blame") },
+            culprit: name,
+            steps,
+        });
+    }
+
+    fn growth_step(&self, pid: u32, t: i64, steps: &mut Vec<Step>) {
+        let Some(s) = self.d.series.get(&format!("p.{pid}.rss")) else { return };
+        let Some(l) = self.w.get(pid, t) else { return };
+        let pts: Vec<_> = s.iter().filter(|p| p.0 >= l.p.start - 3000 && p.0 <= t && p.0 > t - DAY && p.1 != GONE).collect();
+        let (Some(a), Some(z)) = (pts.first(), pts.last()) else { return };
+        if z.1 > a.1 + (32 << 20) {
+            // Desde dónde empieza a subir de verdad.
+            let from = pts.iter().rev().find(|p| p.1 <= a.1 + (z.1 - a.1) / 20).unwrap_or(a);
+            let (n, x, y, d) = (label(&l.p), fmt_bytes(from.1), fmt_bytes(z.1), fmt_dur((z.0 - from.0).max(1000)));
+            steps.push(Step { t: from.0, text: tr!("la memoria de {n} pasa de {x} a {y} en {d}", "{n} memory grows from {x} to {y} in {d}") });
+        }
+    }
+
+    // ───────────── señales y caídas ─────────────
+
+    fn rule_signal(&self, l: &Life, fam: &HashSet<u32>, t: i64, out: &mut Vec<Finding>) {
+        let name = label(&l.p);
+        if matches!(l.sig, 4 | 6 | 7 | 8 | 11 | 31) {
+            let sig = sig_name(l.sig);
+            let mut steps = vec![Step { t, text: tr!("{name} cae con {sig}", "{name} crashes with {sig}") }];
+            if let Some(e) = self.events(t - 1000, t + 1500).iter().find(|e| matches!(&e.k, Kind::Log { src, msg, .. } if src == "kernel" && msg.contains(&format!("[{}]", l.p.pid)))) {
+                steps.push(self.log_step(e));
+            }
+            // Una señal de fallo también puede mandarla otra persona.
+            if !self.events(t - 2000, t + 100).iter().any(|e| e.pid == l.p.pid && matches!(&e.k, Kind::Signal { sig, from, kernel: false, .. } if *sig == l.sig && *from != e.pid)) {
+                out.push(Finding { cause: "crash", score: 0.86, title: tr!("{name} se cayó solo: fallo interno del programa ({sig})", "{name} crashed on its own: internal fault ({sig})"), culprit: name, steps });
+                return;
+            }
+        }
+        let ev = self.events(t - 95_000, t + 200).iter().rev().filter(|e| e.pid == l.p.pid || (fam.contains(&e.pid) && self.w.get(l.p.ppid, t).is_some_and(|p| p.p.pid == e.pid)))
+            .find(|e| matches!(&e.k, Kind::Signal { sig, kernel: false, from, .. } if !fam.contains(from) && (*sig == l.sig || (l.sig == 0 && matches!(sig, 1 | 2 | 15) && (l.code == 128 + sig || l.code == 0 || t - e.t < 10_000)))));
+        let Some(e) = ev else { return };
+        let Kind::Signal { sig, from, from_comm, .. } = &e.k else { return };
+        let sn = sig_name(*sig);
+        let mut steps = vec![Step { t: e.t, text: tr!("{from_comm} (pid {from}) envía {sn} a {name}", "{from_comm} (pid {from}) sends {sn} to {name}") }];
+        // Un TERM de systemd obedece a una orden: buscarla.
+        if *from == 1 || from_comm == "systemd" || from_comm.starts_with("containerd") || from_comm == "dockerd" {
+            let us = unit_stem(&l.p.unit).trim_start_matches("docker:").to_string();
+            let unit_ev = self.events(e.t - 5000, t + 3000).iter().find_map(|x| match &x.k {
+                Kind::Unit { unit, detail, .. } if *unit == l.p.unit && (detail.contains("timeout") || detail.contains("watchdog")) => Some(detail.clone()),
+                _ => None,
+            });
+            if let Some(d) = unit_ev {
+                let wd = d.contains("watchdog");
+                out.push(Finding { cause: if wd { "watchdog" } else { "timeout" }, score: 0.9,
+                    title: if wd { tr!("{name} dejó de responder y systemd lo mató (watchdog)", "{name} stopped responding and systemd killed it (watchdog)") } else { tr!("{name} tardó demasiado y systemd lo mató (timeout)", "{name} took too long and systemd killed it (timeout)") },
+                    culprit: name, steps });
+                return;
+            }
+            let order = self.w.lives.iter().filter(|x| x.p.start <= e.t + 200 && x.p.start > e.t - 95_000).filter(|x| {
+                let c = &x.p.cmd;
+                let verb = |v: &[&str]| v.iter().any(|v| mentions(c, v));
+                (matches!(x.p.comm.as_str(), "systemctl" | "service" | "docker" | "podman") && verb(&["stop", "restart", "kill", "try-restart", "isolate", "rm", "down"]) && (us.is_empty() || mentions(c, &us)))
+                    || matches!(x.p.comm.as_str(), "reboot" | "shutdown" | "poweroff" | "halt")
+                    || (x.p.comm == "systemctl" && verb(&["reboot", "poweroff", "halt"]))
+            }).max_by_key(|x| x.p.start);
+            if let Some(o) = order {
+                let j = self.job(o.p.pid, o.p.start).unwrap_or(o);
+                let (cmd, u) = (clip(&o.p.cmd, 80), user_name(o.p.login.unwrap_or(o.p.uid)));
+                steps.push(Step { t: o.p.start, text: tr!("{u} ejecuta «{cmd}»", "{u} runs “{cmd}”") });
+                if j.p.pid != o.p.pid {
+                    self.origin(j, &mut steps);
+                }
+                let culprit = if j.p.pid == o.p.pid { cmd.clone() } else { label(&j.p) };
+                out.push(Finding { cause: "killed", score: 0.95, title: tr!("no se cayó: lo paró {u} con «{cmd}»", "it did not crash: {u} stopped it with “{cmd}”"), culprit, steps });
+                return;
+            }
+        }
+        let sender = self.job(*from, e.t);
+        let culprit = sender.map_or_else(|| from_comm.clone(), |s| label(&s.p));
+        let user = sender.map_or_else(String::new, |s| who(Some(s.p.login.unwrap_or(s.p.uid))));
+        if let Some(s) = sender {
+            self.origin(s, &mut steps);
+        }
+        out.push(Finding { cause: "killed", score: 0.95, title: tr!("lo mató {culprit}{user} con {sn}", "killed by {culprit}{user} with {sn}"), culprit, steps });
+    }
+
+    // ───────────── recursos y puertos ─────────────
+
+    fn rule_errors(&self, l: &Life, fam: &HashSet<u32>, t: i64, logs: &[&Event], out: &mut Vec<Finding>) {
+        let name = label(&l.p);
+        let errs: Vec<&Event> = self.events(l.p.start.max(t - 2 * MIN), t + 500).iter().filter(|e| fam.contains(&e.pid) && matches!(e.k, Kind::Err { .. })).collect();
+        let find = |f: &dyn Fn(i32, &str) -> bool| errs.iter().rev().find(|e| matches!(&e.k, Kind::Err { errno, call, .. } if f(*errno, call))).copied();
+        let said = |words: &[&str]| logs.iter().rev().find(|e| matches!(&e.k, Kind::Log { msg, .. } if { let m = msg.to_ascii_lowercase(); words.iter().any(|w| m.contains(w)) })).copied();
+
+        // Puerto ocupado
+        let bind = find(&|n, c| n == 98 && c == "bind");
+        let in_use = said(&["address already in use", "eaddrinuse", "port is already allocated", "address in use"]);
+        if bind.is_some() || in_use.is_some() {
+            let e = bind.or(in_use).unwrap();
+            let port = match &e.k {
+                Kind::Err { arg, .. } => arg.trim_start_matches(':').parse().ok(),
+                Kind::Log { msg, .. } => port_in(msg),
+                _ => None,
+            }.or_else(|| in_use.and_then(|e| match &e.k { Kind::Log { msg, .. } => port_in(msg), _ => None }));
+            let mut steps = vec![match port {
+                Some(p) if bind.is_some() => Step { t: e.t, text: tr!("{name} intenta usar el puerto {p} y ya está ocupado", "{name} tries to use port {p}, already taken") },
+                _ => self.log_step(e),
+            }];
+            let holder = port.and_then(|p| listeners_at(self.d, e.t).into_iter().find(|x| x.port == p && !fam.contains(&x.pid)));
+            let hl = holder.as_ref().and_then(|h| self.job(h.pid, e.t));
+            let culprit = hl.map_or_else(|| holder.as_ref().map_or_else(String::new, |h| h.comm.clone()), |h| label(&h.p));
+            let ps = port.map_or_else(|| "?".into(), |p: u16| p.to_string());
+            if let Some(h) = hl {
+                let hp = h.p.pid;
+                steps.push(Step { t: h.p.start, text: tr!("{culprit} (pid {hp}) escucha en el puerto {ps}", "{culprit} (pid {hp}) listens on port {ps}") });
+                self.origin(h, &mut steps);
+            }
+            // ¿Alguien acababa de cambiar el puerto en la configuración?
+            if let Some(c) = self.events(l.p.start - DAY, l.p.start + 500).iter().rev().find(|c| matches!(&c.k, Kind::File { diff, .. } if diff.lines().any(|d| d.starts_with('+') && mentions(d, &ps))) && self.relevance(l, c, logs) > 0.5) {
+                steps.push(Step { t: c.t, text: file_text(c) });
+            }
+            // Muchos programas prueban un puerto y pasan al siguiente: si no murió enseguida, es dudoso.
+            let soon = t - e.t < 15_000;
+            let by = if culprit.is_empty() { String::new() } else { tr!(": lo tiene {culprit}", ": held by {culprit}") };
+            out.push(Finding { cause: "port_conflict", score: if in_use.is_some() || soon { 0.95 } else { 0.5 }, title: tr!("puerto {ps} ocupado{by}", "port {ps} already in use{by}"), culprit, steps });
+        }
+
+        // Descriptores de archivo
+        let emfile = find(&|n, _| n == 24 || n == 23);
+        let many = said(&["too many open files", "emfile", "enfile"]);
+        if let Some(e) = emfile.or(many) {
+            let mut steps = vec![if emfile.is_some() { Step { t: e.t, text: tr!("{name} no puede abrir más archivos ni conexiones", "{name} cannot open more files or connections") } } else { self.log_step(e) }];
+            if let Some((p, m)) = fam.iter().filter_map(|p| Some((self.d.at(&format!("p.{p}.fds"), t)?, self.d.at(&format!("p.{p}.fdmax"), t)?))).max() {
+                steps.push(Step { t: e.t, text: tr!("tiene {p} descriptores abiertos de un máximo de {m}", "it has {p} open descriptors out of {m}") });
+            }
+            let sys = matches!(e.k, Kind::Err { errno: 23, .. });
+            out.push(Finding { cause: "fd_exhaustion", score: if emfile.is_some() { 0.93 } else { 0.9 },
+                title: if sys { tr!("la máquina agotó el máximo de archivos abiertos", "the machine ran out of file handles") } else { tr!("{name} agotó sus descriptores de archivo (fuga o límite bajo)", "{name} exhausted its file descriptors (leak or low limit)") },
+                culprit: name.clone(), steps });
+        }
+
+        // Disco averiado o montado en solo lectura
+        if let Some(e) = find(&|n, _| n == 5 || n == 30).or_else(|| said(&["read-only file system", "input/output error"])) {
+            let ro = matches!(&e.k, Kind::Err { errno: 30, .. }) || matches!(&e.k, Kind::Log { msg, .. } if msg.to_ascii_lowercase().contains("read-only"));
+            let mut steps = vec![if let Kind::Err { call, errno, .. } = &e.k { Step { t: e.t, text: tr!("{name} recibe {} en {call}", "{name} gets {} on {call}", errno_name(*errno)) } } else { self.log_step(e) }];
+            for k in self.events(t - 60 * MIN, t + 500).iter().filter(|e| matches!(&e.k, Kind::Log { src, msg, .. } if src == "kernel" && ["I/O error", "read-only", "EXT4-fs error", "XFS (", "critical medium"].iter().any(|w| msg.contains(w)))).take(3) {
+                steps.push(self.log_step(k));
+            }
+            out.push(Finding { cause: if ro { "read_only_fs" } else { "io_error" }, score: 0.92,
+                title: if ro { tr!("el sistema de archivos está en solo lectura", "the filesystem is read-only") } else { tr!("errores de lectura/escritura en el disco", "disk I/O errors") }, culprit: String::new(), steps });
+        }
+
+        // Sin hueco para más procesos
+        if let Some(e) = find(&|n, c| n == 11 && c == "fork").or_else(|| said(&["resource temporarily unavailable", "can't start new thread", "unable to create new native thread"])) {
+            out.push(Finding { cause: "process_limit", score: 0.9, title: tr!("{name} no puede crear más procesos o hilos (límite alcanzado)", "{name} cannot create more processes or threads (limit reached)"), culprit: name.clone(),
+                steps: vec![if matches!(e.k, Kind::Log { .. }) { self.log_step(e) } else { Step { t: e.t, text: tr!("fork devuelve EAGAIN a {name}", "fork returns EAGAIN to {name}") } }] });
+        }
+
+        if let Some(e) = said(&["certificate has expired", "certificate expired", "cert_has_expired"]) {
+            out.push(Finding { cause: "cert_expired", score: 0.9, title: tr!("certificado TLS caducado", "expired TLS certificate"), culprit: String::new(), steps: vec![self.log_step(e)] });
+        }
+
+        // Permiso denegado
+        if let Some(e) = find(&|n, _| n == 13) {
+            let Kind::Err { arg, call, .. } = &e.k else { return };
+            let ch = self.attr_change(arg, e.t);
+            let mut steps = vec![Step { t: e.t, text: tr!("{name} no tiene permiso para {arg} ({call})", "{name} has no permission for {arg} ({call})") }];
+            if let Some(c) = ch {
+                steps.push(Step { t: c.t, text: file_text(c) });
+            }
+            let told = logs.iter().any(|x| matches!(&x.k, Kind::Log { msg, .. } if msg.to_ascii_lowercase().contains("permission denied") || msg.contains(arg.as_str())));
+            let mut score: f32 = if ch.is_some() { 0.95 } else if told { 0.88 } else { 0.66 };
+            if t - e.t > 15_000 {
+                score *= 0.7;
+            }
+            out.push(Finding { cause: "permissions", score, title: tr!("permiso denegado en {arg}", "permission denied on {arg}"), culprit: arg.clone(), steps });
+        }
+    }
+
+    /// Último cambio de permisos en la ruta o en uno de sus directorios.
+    fn attr_change(&self, path: &str, t: i64) -> Option<&'a Event> {
+        self.events(t - 7 * DAY, t + 100).iter().rev().find(|e| matches!(&e.k, Kind::File { path: p, op, diff, .. }
+            if (*op == FileOp::Attr || (*op == FileOp::Write && (diff.starts_with("modo") || diff.starts_with("dueño")))) && (p == path || path.starts_with(&format!("{p}/")) || (!path.starts_with('/') && base(p) == base(path)))))
+    }
+
+    // ───────────── dependencias ─────────────
+
+    fn rule_dependency(&self, l: &Life, fam: &HashSet<u32>, t: i64, logs: &[&Event], depth: u32, out: &mut Vec<Finding>) {
+        let name = label(&l.p);
+        let mut seen = HashSet::new();
+        for e in self.events(t - MIN, t + 500).iter().rev().filter(|e| fam.contains(&e.pid)) {
+            let Kind::ConnFail { port, addr, .. } = &e.k else { continue };
+            if !seen.insert((*port, addr.clone())) || seen.len() > 5 {
+                continue;
+            }
+            let local = addr.starts_with("127.") || addr == "::1" || addr == "0.0.0.0" || addr == "::";
+            let lst = listeners_at(self.d, e.t);
+            if local && lst.iter().any(|x| x.port == *port) {
+                continue; // p. ej. ::1 falla y 127.0.0.1 funciona
+            }
+            let dest = if addr.contains(':') { format!("[{addr}]:{port}") } else { format!("{addr}:{port}") };
+            let mut steps = vec![Step { t: e.t, text: tr!("{name} no consigue conectar con {dest}", "{name} cannot connect to {dest}") }];
+            let told = logs.iter().any(|x| matches!(&x.k, Kind::Log { msg, .. } if { let m = msg.to_ascii_lowercase(); m.contains("refused") || m.contains("connect") || m.contains(&port.to_string()) }));
+            // Si vivió un buen rato con la conexión fallando, no murió por eso.
+            let near = t - e.t < 10_000;
+            let score = if near { if told { 0.94 } else { 0.86 } } else { 0.55 };
+            // ¿Quién escuchaba ahí antes, y por qué dejó de hacerlo?
+            let closed = self.events(e.t - DAY, e.t).iter().rev().find(|x| matches!(&x.k, Kind::Listen { port: p, open: false, .. } if p == port) && (local || self.w.get(x.pid, x.t).is_some()));
+            let dep = closed.filter(|_| local).and_then(|c| self.w.get(c.pid, c.t).map(|d| (c, d)));
+            if let Some((c, d)) = dep.filter(|(_, d)| !fam.contains(&d.p.pid)) {
+                let dn = label(&d.p);
+                steps.push(Step { t: c.t, text: tr!("{dn} deja de escuchar en el puerto {port}", "{dn} stops listening on port {port}") });
+                let end = d.end.unwrap_or(c.t);
+                let root = if depth < 3 { self.explain(d, end, depth + 1).into_iter().next().filter(|f| f.score >= 0.6) } else { None };
+                match root {
+                    Some(r) => {
+                        steps.push(Step { t: end, text: self.end_text(d) });
+                        steps.extend(r.steps);
+                        out.push(Finding { cause: "dependency_down", score, title: tr!("{name} depende de {dn}, que cayó antes: {}", "{name} depends on {dn}, which went down first: {}", r.title), culprit: format!("{dn} [{}] {}", r.cause, r.culprit).trim().to_string(), steps });
+                    }
+                    None => out.push(Finding { cause: "dependency_down", score, title: tr!("{name} depende de {dn}, que ya no estaba en el puerto {port}", "{name} depends on {dn}, which was gone from port {port}"), culprit: dn, steps }),
+                }
+                continue;
+            }
+            out.push(Finding { cause: "dependency_down", score: score - 0.04,
+                title: if local { tr!("{name} necesita algo en el puerto {port} y no hay nadie escuchando", "{name} needs something on port {port} and nobody is listening") } else { tr!("{name} no llega a {dest}", "{name} cannot reach {dest}") },
+                culprit: dest, steps });
+        }
+    }
+
+    // ───────────── cambios ─────────────
+
+    /// Cuánto tiene que ver un archivo con este proceso (0 a 1).
+    fn relevance(&self, l: &Life, e: &Event, logs: &[&Event]) -> f32 {
+        let Kind::File { path, .. } = &e.k else { return 0.0 };
+        let b = base(path);
+        let mut r: f32 = 0.0;
+        if l.last_open.as_ref().is_some_and(|(p, _)| p == path || (!p.starts_with('/') && base(p) == b)) {
+            r = 0.95;
+        }
+        for x in logs {
+            let Kind::Log { msg, .. } = &x.k else { continue };
+            if msg.contains(path.as_str()) {
+                r = r.max(0.96);
+            } else if b.len() >= 5 && b.contains('.') && mentions(msg, b) {
+                r = r.max(0.9);
+            }
+        }
+        if l.p.cmd.split([' ', '=']).any(|a| a == path || (!a.starts_with('/') && a.len() > 3 && a.contains('.') && base(a) == b)) {
+            r = r.max(0.88);
+        }
+        if self.names(l).iter().any(|n| path.split('/').any(|c| c == n || stem(c) == n || c.starts_with(&format!("{n}.")))) {
+            r = r.max(0.8);
+        }
+        let dns = matches!(path.as_str(), "/etc/hosts" | "/etc/resolv.conf" | "/etc/nsswitch.conf");
+        if dns {
+            let told = logs.iter().any(|x| matches!(&x.k, Kind::Log { msg, .. } if { let m = msg.to_ascii_lowercase(); ["name resolution", "name or service", "resolve", "getaddrinfo", "enotfound", "no such host", "eai_again", "unknown host"].iter().any(|w| m.contains(w)) }));
+            r = r.max(if told { 0.93 } else { 0.2 });
+        }
+        r
+    }
+
+    fn rule_change(&self, l: &Life, fam: &HashSet<u32>, t: i64, logs: &[&Event], out: &mut Vec<Finding>) {
+        let name = label(&l.p);
+        let quick = t - l.p.start < 20_000;
+        let by_itself = l.code != 0 || matches!(l.sig, 4 | 6 | 7 | 8 | 11);
+        // Última vez que este programa arrancó y aguantó: los cambios previos quedan exculpados.
+        let good = self.w.lives.iter().filter(|x| x.p.start < l.p.start && !x.replaced && x.p.pid != l.p.pid && label(&x.p) == name && x.p.unit == l.p.unit)
+            .filter(|x| x.end.unwrap_or(i64::MAX) - x.p.start > 20_000 || x.end.is_some_and(|_| !x.failed() || x.sig == 15) || (x.end.unwrap_or(0) - x.p.start) > 2 * (t - l.p.start).max(1000))
+            .map(|x| x.p.start).max();
+        let mut best: Option<(f32, &Event)> = None;
+        for e in self.events(t - 7 * DAY, t + 500) {
+            if !matches!(e.k, Kind::File { .. }) || fam.contains(&e.pid) {
+                continue;
+            }
+            let mut s = self.relevance(l, e, logs);
+            if s < 0.1 {
+                continue;
+            }
+            s *= if e.t < l.p.start {
+                if good.is_some_and(|g| e.t < g - 500) { 0.15 }
+                else if !quick { 0.45 }
+                else if good.is_some() { 1.0 }
+                else if l.p.start - e.t < 10 * MIN { 0.97 }
+                else if l.p.start - e.t < DAY { 0.9 }
+                else { 0.75 }
+            } else if t - e.t < 10_000 { 0.97 } else { 0.5 };
+            if !by_itself {
+                s *= 0.2;
+            }
+            if best.is_none_or(|b| s >= b.0) {
+                best = Some((s, e));
+            }
+        }
+        // Un archivo que falta sin que se viera borrarlo.
+        if let Some((p, 2)) = &l.last_open {
+            let told = logs.iter().any(|x| matches!(&x.k, Kind::Log { msg, .. } if msg.contains(p.as_str()) || (base(p).len() > 4 && mentions(msg, base(p)))));
+            let arg = l.p.cmd.split([' ', '=']).any(|a| a == p);
+            if (told || arg) && quick && best.is_none_or(|b| b.0 < 0.85) {
+                out.push(Finding { cause: "file_missing", score: if told { 0.88 } else { 0.8 }, title: tr!("falta el archivo {p}", "file {p} is missing"), culprit: p.clone(),
+                    steps: vec![Step { t, text: tr!("{name} intenta abrir {p} y no existe", "{name} tries to open {p}, which does not exist") }] });
+            }
+        }
+        let Some((score, e)) = best.filter(|b| b.0 >= 0.3) else { return };
+        let Kind::File { path, op, diff, .. } = &e.k else { return };
+        let mut steps = vec![];
+        if let Some(x) = logs.iter().rev().find(|x| matches!(&x.k, Kind::Log { msg, .. } if msg.contains(base(path)))).or_else(|| logs.last()) {
+            steps.push(self.log_step(x));
+        }
+        steps.push(Step { t: e.t, text: file_text(e) });
+        if let Some(j) = self.job(e.pid, e.t).filter(|j| j.p.pid != e.pid) {
+            self.origin(j, &mut steps);
+        }
+        let bin = ["/bin/", "/sbin/", "/lib/", "/lib64/"].iter().any(|d| path.contains(d)) && diff.contains("bytes");
+        let (cause, title) = match op {
+            FileOp::Delete | FileOp::Rename => ("file_missing", tr!("borraron {path}", "{path} was deleted")),
+            FileOp::Attr => ("permissions", tr!("cambiaron los permisos de {path}", "permissions of {path} changed")),
+            _ if bin => ("binary_changed", tr!("se actualizó {path}", "{path} was updated")),
+            _ => ("bad_config", tr!("cambio en {path}", "change in {path}")),
+        };
+        out.push(Finding { cause, score, title, culprit: path.clone(), steps });
+    }
+
+    fn log_step(&self, e: &Event) -> Step {
+        let Kind::Log { src, msg, .. } = &e.k else { return Step { t: e.t, text: String::new() } };
+        Step { t: e.t, text: format!("{}: «{}»", base(src), clip(msg, 200)) }
+    }
+
+    fn rule_log(&self, l: &Life, t: i64, logs: &[&Event], out: &mut Vec<Finding>) {
+        let name = label(&l.p);
+        let bad = |e: &&&Event| matches!(&e.k, Kind::Log { src, prio, .. } if src != "kernel" && src != "systemd" && *prio <= 6) && t - e.t < 30_000;
+        let Some(e) = logs.iter().rev().find(bad) else { return };
+        let Kind::Log { msg, .. } = &e.k else { return };
+        out.push(Finding { cause: "app_error", score: 0.6, title: tr!("error del propio programa: «{}»", "error in the program itself: “{}”", clip(msg, 140)), culprit: name, steps: vec![self.log_step(e)] });
+    }
+
+    // ───────────── conjunto ─────────────
+
+    pub fn explain(&self, l: &Life, t: i64, depth: u32) -> Vec<Finding> {
+        let fam = self.family(l, t);
+        let logs = self.logs_of(l, &fam, l.p.start.max(t - 2 * MIN) - 200, t + 2000);
+        let mut out = vec![];
+        self.rule_oom(l, &fam, t, &logs, &mut out);
+        self.rule_disk(l, &fam, t, &logs, &mut out);
+        self.rule_signal(l, &fam, t, &mut out);
+        self.rule_errors(l, &fam, t, &logs, &mut out);
+        self.rule_dependency(l, &fam, t, &logs, depth, &mut out);
+        self.rule_change(l, &fam, t, &logs, &mut out);
+        self.rule_log(l, t, &logs, &mut out);
+        // Un fallo interno tras cambiar el binario o la configuración apunta al cambio.
+        if let (Some(c), Some(f)) = (out.iter().position(|f| f.cause == "crash"), out.iter().find(|f| matches!(f.cause, "binary_changed" | "bad_config") && f.score > 0.7)) {
+            let s = f.score;
+            out[c].score = out[c].score.min(s - 0.05);
+        }
+        // Si lo mataron desde fuera, sus propios errores no son la causa.
+        if l.sig == 9 && out.iter().any(|f| f.score >= 0.95 && matches!(f.cause, "killed" | "oom")) {
+            out.iter_mut().filter(|f| !matches!(f.cause, "killed" | "oom")).for_each(|f| f.score *= 0.5);
+        }
+        for f in &mut out {
+            f.steps.sort_by_key(|s| std::cmp::Reverse(s.t));
+            f.steps.dedup();
+        }
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out
+    }
+
+    pub fn end_text(&self, l: &Life) -> String {
+        let n = label(&l.p);
+        let up = fmt_dur(l.end.unwrap_or(l.p.start) - l.p.start);
+        if l.sig != 0 {
+            let s = sig_name(l.sig);
+            tr!("{n} termina por {s} (llevaba {up})", "{n} is terminated by {s} (up {up})")
+        } else if !l.known {
+            tr!("{n} desaparece (llevaba {up})", "{n} disappears (up {up})")
+        } else {
+            let c = l.code;
+            tr!("{n} termina con código {c} (llevaba {up})", "{n} exits with code {c} (up {up})")
+        }
+    }
+
+    /// Muertes que importan, de todo o de lo que pida `target`. Las de una misma
+    /// racha (un servicio que reintenta) cuentan una vez, por la primera.
+    pub fn deaths(&self, target: Option<&str>, from: i64, to: i64) -> Vec<&Life> {
+        let mut v: Vec<&Life> = self.w.lives.iter().filter(|l| !l.replaced && l.end.is_some_and(|e| e >= from && e <= to) && l.p.comm != "blackbox").collect();
+        match target {
+            Some(tg) => {
+                let top = v.iter().map(|l| matches(&l.p, tg)).max().unwrap_or(0);
+                v.retain(|l| top > 0 && matches(&l.p, tg) == top);
+                // Mejor el proceso principal que sus ayudantes.
+                let pids: HashSet<u32> = v.iter().map(|l| l.p.pid).collect();
+                let main: Vec<&Life> = v.iter().copied().filter(|l| !pids.contains(&l.p.ppid)).collect();
+                if main.iter().any(|l| l.failed()) || !v.iter().any(|l| l.failed()) {
+                    v = main;
+                }
+            }
+            None => v.retain(|l| {
+                let up = l.end.unwrap() - l.p.start;
+                let daemon = l.p.unit.ends_with(".service") || l.p.unit.starts_with("docker:") || up > 30_000 || self.listened(l);
+                let shell = SHELLS.contains(&l.p.comm.trim_start_matches('-')) && label(&l.p) == l.p.comm;
+                (l.failed() && daemon && !shell && l.sig != 2 && l.sig != 13) || matches!(l.sig, 4 | 6 | 7 | 8 | 11) || self.oomed(l)
+            }),
+        }
+        v.sort_by_key(|l| l.end);
+        let mut out: Vec<&Life> = vec![];
+        for l in v {
+            let same = out.iter().rev().take(20).position(|o| label(&o.p) == label(&l.p) && o.p.unit == l.p.unit && l.end.unwrap() - o.end.unwrap() < 5 * MIN);
+            match same.map(|i| out.len() - 1 - i) {
+                // Un reinicio ordenado seguido de un arranque fallido: lo interesante es el fallo.
+                Some(i) if l.failed() && (!out[i].failed() || self.orderly(out[i])) => out[i] = l,
+                Some(i) if !target.is_some() || (out[i].failed() && (l.end.unwrap() - out[i].end.unwrap() < 2 * MIN)) => {}
+                _ => out.push(l),
+            }
+        }
+        out
+    }
+
+    fn orderly(&self, l: &Life) -> bool { matches!(l.sig, 1 | 2 | 15) || l.code == 143 || l.code == 130 }
+    fn listened(&self, l: &Life) -> bool {
+        self.d.events.iter().any(|e| match &e.k {
+            Kind::Listen { .. } => e.pid == l.p.pid && e.t >= l.p.start && l.end.is_none_or(|x| e.t <= x + 1000),
+            Kind::Snapshot { listeners, .. } => listeners.iter().any(|x| x.pid == l.p.pid) && l.alive(e.t),
+            _ => false,
+        })
+    }
+    fn oomed(&self, l: &Life) -> bool {
+        let t = l.end.unwrap_or(0);
+        l.sig == 9 && self.events(t - 10_000, t + 1000).iter().any(|e| e.pid == l.p.pid && matches!(e.k, Kind::Oom { .. }))
+    }
+
+    /// Vivo pero con problemas: errores del kernel o conexiones fallidas.
+    fn degraded(&self, target: &str, from: i64, to: i64, at: i64) -> Option<(&Life, i64)> {
+        self.events(from, to).iter().filter(|e| matches!(e.k, Kind::Err { .. } | Kind::ConnFail { .. })).filter_map(|e| {
+            let l = self.w.ancestors(e.pid, e.t).into_iter().find(|l| matches(&l.p, target) >= 2)?;
+            Some((l, e.t))
+        }).min_by_key(|x| (x.1 - at).abs())
+    }
+
+    fn context(&self, t: i64) -> Vec<String> {
+        let g = |n: &str| self.d.at(n, t);
+        let mut v = vec![];
+        if let (Some(u), Some(s)) = (g("cpu.user"), g("cpu.sys")) {
+            let io = g("cpu.iowait").unwrap_or(0) / 100;
+            v.push(tr!("CPU {} % (espera de disco {io} %)", "CPU {}% (iowait {io}%)", (u + s) / 100));
+        }
+        if let (Some(a), Some(tot)) = (g("mem.avail"), g("mem.total")) {
+            let (a, tot) = (fmt_bytes(a), fmt_bytes(tot));
+            v.push(tr!("memoria libre {a} de {tot}", "free memory {a} of {tot}"));
+        }
+        for m in self.mounts() {
+            if let Some((f, i)) = self.disk_level(&m, t).filter(|(f, i)| *f < 0.1 || *i < 0.05) {
+                let p = 100.0 - f.min(i) * 100.0;
+                v.push(tr!("{m} al {p:.0} %", "{m} at {p:.0}%"));
+            }
+        }
+        v
+    }
+
+    pub fn why(&self, target: Option<&str>, at: Option<i64>, from: i64, to: i64) -> Report {
+        let mut rep = Report { symptom: None, confidence: None, best: None, others: vec![], context: vec![], notes: vec![] };
+        let anchor = at.unwrap_or(to);
+        // Con hora: lo más cercano dentro de la media hora. Sin hora: lo último.
+        let (a, b) = at.map_or((from, to), |t| ((t - 30 * MIN).max(from), (t + 5 * MIN).min(to)));
+        let mut deaths = self.deaths(target, a, b);
+        if deaths.iter().any(|l| l.failed()) {
+            deaths.retain(|l| l.failed());
+        }
+        let pick = deaths.into_iter().min_by_key(|l| (l.end.unwrap() - anchor).abs());
+        let alive = target.and_then(|tg| self.degraded(tg, a, b, anchor));
+        let reboot = self.reboots(a, b).into_iter().min_by_key(|r| (r.symptom.as_ref().map_or(0, |s| s.t) - anchor).abs());
+        if let Some(r) = reboot.filter(|r| target.is_none() || pick.is_none_or(|l| (l.end.unwrap() - r.symptom.as_ref().unwrap().t).abs() < 5000)) {
+            if target.is_none() || alive.is_none() {
+                return r;
+            }
+        }
+        // Una muerte limpia pesa menos que un error reciente en un proceso vivo.
+        let (l, t, kind) = match (pick, alive) {
+            (Some(l), _) if l.failed() || !l.known => (l, l.end.unwrap(), "exit"),
+            (_, Some((l, t))) => (l, t, "degraded"),
+            (Some(l), None) => (l, l.end.unwrap(), "exit"),
+            (None, None) => {
+                if let Some(r) = target.and_then(|tg| self.unit_failure(tg, a, b, anchor)) {
+                    return r;
+                }
+                if let Some(tg) = target {
+                    let known = self.w.lives.iter().any(|l| matches(&l.p, tg) >= 2);
+                    rep.notes.push(if known { tr!("«{tg}» no falló en ese periodo, que yo haya visto.", "“{tg}” did not fail in that period, as far as I saw.") }
+                        else { tr!("No he visto ningún proceso ni servicio llamado «{tg}» en ese periodo.", "I saw no process or service called “{tg}” in that period.") });
+                } else {
+                    rep.notes.push(tr!("No hay ninguna avería registrada en ese periodo.", "No failure was recorded in that period."));
+                }
+                return rep;
+            }
+        };
+        let text = if kind == "exit" { self.end_text(l) } else {
+            let n = label(&l.p);
+            tr!("{n} sigue vivo, pero con errores", "{n} is alive, but hitting errors")
+        };
+        rep.symptom = Some(Symptom { t, pid: l.p.pid, name: label(&l.p), text, kind });
+        rep.context = self.context(t);
+        let f = self.explain(l, t, 0);
+        if l.known && !l.failed() && kind == "exit" && !f.iter().any(|x| x.cause == "killed") {
+            rep.notes.push(tr!("Terminó con normalidad (código 0): no parece una avería.", "It ended normally (code 0): this does not look like a failure."));
+            return rep;
+        }
+        self.conclude(&mut rep, f);
+        self.gaps(&mut rep, t);
+        rep
+    }
+
+    fn conclude(&self, rep: &mut Report, mut f: Vec<Finding>) {
+        f.retain(|x| x.score >= 0.4);
+        if f.is_empty() || f[0].score < 0.5 {
+            rep.notes.push(tr!("No sé por qué: no hay pruebas suficientes en lo grabado.", "I don't know why: the recording has no sufficient evidence."));
+            rep.others = f;
+            return;
+        }
+        let best = f.remove(0);
+        let mut c = if best.score >= 0.85 { Confidence::High } else if best.score >= 0.65 { Confidence::Medium } else { Confidence::Low };
+        if f.first().is_some_and(|o| best.score - o.score < 0.03 && o.cause != best.cause) && c == Confidence::High {
+            c = Confidence::Medium;
+        }
+        rep.confidence = Some(c);
+        rep.best = Some(best);
+        f.truncate(3);
+        rep.others = f;
+    }
+
+    /// Avisa si justo antes no se estaba grabando.
+    fn gaps(&self, rep: &mut Report, t: i64) {
+        if let Some(s) = self.d.series.get("tick") {
+            let i = s.partition_point(|p| p.0 <= t);
+            for w in s[i.saturating_sub(120)..(i + 1).min(s.len())].windows(2) {
+                if w[1].0 - w[0].0 > 60_000 {
+                    let (a, b) = (fmt_rel_day(w[0].0, t), fmt_rel_day(w[1].0, t));
+                    rep.notes.push(tr!("Ojo: no hay grabación entre {a} y {b}.", "Note: nothing was recorded between {a} and {b}."));
+                }
+            }
+        }
+        if self.events(t - 10 * MIN, t).iter().any(|e| matches!(e.k, Kind::Dropped { .. })) {
+            rep.notes.push(tr!("Ojo: se perdieron eventos por exceso de actividad.", "Note: some events were lost due to heavy load."));
+        }
+    }
+
+    /// Un servicio que falla sin llegar a tener proceso.
+    fn unit_failure(&self, target: &str, a: i64, b: i64, at: i64) -> Option<Report> {
+        let tg = target.trim_end_matches(".service");
+        let (e, unit, detail) = self.events(a, b).iter().filter_map(|e| match &e.k {
+            Kind::Unit { unit, state, detail } if matches!(state.as_str(), "failed" | "start_failed" | "exited") && stem(unit) == tg => Some((e, unit, detail)),
+            _ => None,
+        }).min_by_key(|x| (x.0.t - at).abs())?;
+        let fake = Life { p: Proc { comm: tg.into(), cmd: tg.into(), unit: unit.clone(), start: e.t, ..Default::default() }, end: Some(e.t), code: 1, sig: 0, known: true, last_open: None, t_seen: e.t, replaced: false };
+        let mut rep = Report {
+            symptom: Some(Symptom { t: e.t, pid: 0, name: tg.into(), text: tr!("{unit} falla ({detail})", "{unit} fails ({detail})"), kind: "unit" }),
+            confidence: None, best: None, others: vec![], context: self.context(e.t), notes: vec![],
+        };
+        let f = self.explain(&fake, e.t, 0);
+        self.conclude(&mut rep, f);
+        Some(rep)
+    }
+
+    // ───────────── reinicios ─────────────
+
+    fn reboots(&self, a: i64, b: i64) -> Vec<Report> {
+        let mut out = vec![];
+        let mut prev: Option<(&str, i64)> = None;
+        for (i, e) in self.d.events.iter().enumerate() {
+            let Kind::Start { boot, .. } = &e.k else { continue };
+            if let Some((pb, _)) = prev.filter(|(pb, _)| pb != boot) {
+                let _ = pb;
+                let before = &self.d.events[..i];
+                let last = before.last().map_or(e.t, |x| x.t).max(self.d.series.get("tick").and_then(|s| s[..s.partition_point(|p| p.0 < e.t - 500)].last().map(|p| p.0)).unwrap_or(0));
+                if last >= a && last <= b || e.t >= a && e.t <= b {
+                    out.push(self.reboot(before, last, e.t));
+                }
+            }
+            prev = Some((boot, e.t));
+        }
+        out
+    }
+
+    fn reboot(&self, before: &[Event], last: i64, up: i64) -> Report {
+        let clean = before.iter().rev().take(200).any(|e| matches!(e.k, Kind::Stop) && last - e.t < 10_000);
+        let order = self.w.lives.iter().filter(|l| l.p.start > last - 3 * MIN && l.p.start <= last + 1000).filter(|l| matches!(l.p.comm.as_str(), "reboot" | "shutdown" | "poweroff" | "halt") || (l.p.comm == "systemctl" && ["reboot", "poweroff", "halt", "kexec"].iter().any(|v| mentions(&l.p.cmd, v)))).last();
+        let panic = before.iter().rev().take_while(|e| last - e.t < 5 * MIN).find(|e| matches!(&e.k, Kind::Log { src, msg, .. } if src == "kernel" && ["panic", "BUG:", "Oops", "hung task", "Machine check", "thermal", "watchdog: "].iter().any(|w| msg.contains(w))));
+        let d = fmt_dur(up - last);
+        let mut rep = Report {
+            symptom: Some(Symptom { t: last, pid: 0, name: tr!("la máquina", "the machine"), text: tr!("la máquina se reinicia (sin grabación durante {d})", "the machine reboots (no recording for {d})"), kind: "reboot" }),
+            confidence: None, best: None, others: vec![], context: self.context(last), notes: vec![],
+        };
+        let mk = |cause, score, title, culprit, steps| vec![Finding { cause, score, title, culprit, steps }];
+        let f = if let Some(o) = order {
+            let (u, c) = (user_name(o.p.login.unwrap_or(o.p.uid)), clip(&o.p.cmd, 80));
+            let mut steps = vec![];
+            self.origin(self.job(o.p.pid, o.p.start).unwrap_or(o), &mut steps);
+            mk("reboot", 0.95, tr!("{u} la reinició con «{c}»", "{u} rebooted it with “{c}”"), c, steps)
+        } else if let Some(p) = panic {
+            mk("kernel_panic", 0.88, tr!("fallo del kernel", "kernel failure"), "kernel".into(), vec![self.log_step(p)])
+        } else if clean {
+            mk("reboot", 0.7, tr!("apagado ordenado, sin orden visible (¿botón, hipervisor?)", "orderly shutdown with no visible command (button, hypervisor?)"), String::new(), vec![])
+        } else {
+            mk("power_loss", 0.7, tr!("corte brusco: se fue la luz, la resetearon o se colgó el kernel", "abrupt stop: power loss, hard reset or kernel hang"), String::new(), vec![Step { t: last, text: tr!("la grabación se corta sin apagado ordenado", "the recording stops with no orderly shutdown") }])
+        };
+        self.conclude(&mut rep, f);
+        rep
+    }
+
+    /// Todas las averías del periodo, de más antigua a más reciente.
+    pub fn incidents(&self, from: i64, to: i64) -> Vec<Report> {
+        let mut out: Vec<Report> = self.reboots(from, to);
+        for l in self.deaths(None, from, to) {
+            let t = l.end.unwrap();
+            // Al apagar cae todo: ya lo cuenta el reinicio.
+            if out.iter().any(|r| r.symptom.as_ref().is_some_and(|s| s.kind == "reboot" && s.t - t < 90_000 && t <= s.t + 1000)) {
+                continue;
+            }
+            let mut rep = Report { symptom: Some(Symptom { t, pid: l.p.pid, name: label(&l.p), text: self.end_text(l), kind: "exit" }), confidence: None, best: None, others: vec![], context: self.context(t), notes: vec![] };
+            let f = self.explain(l, t, 0);
+            self.conclude(&mut rep, f);
+            out.push(rep);
+        }
+        out.sort_by_key(|r| r.symptom.as_ref().map_or(0, |s| s.t));
+        out
+    }
+}
+
+fn oom_target(e: &Event) -> u32 {
+    match &e.k { Kind::Log { msg, .. } => oom_pid(msg).unwrap_or(0), _ => e.pid }
+}
+
+/// «Out of memory: Killed process 1234 (name)»
+fn oom_pid(m: &str) -> Option<u32> {
+    m.split("Killed process ").nth(1)?.split(' ').next()?.parse().ok()
+}
+
+/// Puerto en un mensaje como «bind 0.0.0.0:8080: address already in use».
+fn port_in(m: &str) -> Option<u16> {
+    let n = |s: &str| s.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<u16>().ok().filter(|p| *p > 0);
+    let l = m.to_ascii_lowercase();
+    m.match_indices(':').filter_map(|(i, _)| n(&m[i + 1..])).find(|p| *p > 59)
+        .or_else(|| l.find("port ").and_then(|i| n(&l[i + 5..])))
+        .or_else(|| l.find("port=").and_then(|i| n(&l[i + 5..])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(comm: &str, cmd: &str) -> Proc { Proc { pid: 5, comm: comm.into(), cmd: cmd.into(), ..Default::default() } }
+
+    #[test]
+    fn nombres() {
+        assert_eq!(label(&p("bash", "/bin/bash /opt/backup.sh -v")), "backup.sh");
+        assert_eq!(label(&p("python3", "python3 -u /srv/app.py")), "app.py");
+        assert_eq!(label(&p("sh", "/bin/sh -c /opt/limpia.sh >/dev/null")), "limpia.sh");
+        assert_eq!(label(&p("nginx", "nginx: master process")), "nginx");
+        assert!(matches(&p("bash", "bash /opt/backup.sh"), "backup") == 3);
+        assert!(matches(&p("vim", "vim /etc/nginx/nginx.conf"), "nginx") == 0, "editar su config no es ser nginx");
+        assert!(mentions("error in app.conf:3", "app.conf") && !mentions("myapp.conf", "app.conf"));
+        assert_eq!(port_in("12:30:15 bind 0.0.0.0:8080: address already in use"), Some(8080));
+        assert_eq!(oom_pid("Out of memory: Killed process 42 (x) total-vm"), Some(42));
+    }
+
+    fn ex(t: i64, pid: u32, ppid: u32, cmd: &str) -> Event {
+        let comm = base(cmd.split(' ').next().unwrap()).to_string();
+        Event { t, pid, k: Kind::Exec { p: ExecInfo { ppid, comm, cmd: cmd.into(), uid: 0, login: None, unit: String::new(), start: t } } }
+    }
+    fn exit(t: i64, pid: u32, code: i32, sig: i32) -> Event {
+        Event { t, pid, k: Kind::Exit { comm: String::new(), code, sig, last_open: None, known: true } }
+    }
+    fn run(events: Vec<Event>, target: &str) -> Report {
+        let d = Data { events, ..Default::default() };
+        let to = d.events.last().unwrap().t + 1000;
+        Ctx::new(&d).why(Some(target), None, 0, to)
+    }
+
+    #[test]
+    fn sin_pruebas_no_inventa() {
+        // Muere con código 1 y, cerca, cambia un archivo que no tiene nada que ver.
+        let r = run(vec![
+            ex(1000, 10, 1, "/usr/bin/miapp"),
+            Event { t: 49_000, pid: 99, k: Kind::File { path: "/etc/motd".into(), op: FileOp::Write, by: String::new(), user: None, diff: String::new() } },
+            exit(50_000, 10, 1, 0),
+        ], "miapp");
+        assert!(r.best.is_none() && r.symptom.is_some(), "{r:?}");
+    }
+
+    #[test]
+    fn muerte_limpia_no_es_averia() {
+        let r = run(vec![ex(1000, 10, 1, "/usr/bin/miapp"), exit(50_000, 10, 0, 0)], "miapp");
+        assert!(r.best.is_none() && !r.notes.is_empty());
+    }
+
+    #[test]
+    fn cambio_exculpado_por_arranque_posterior_correcto() {
+        let cfg = |t| Event { t, pid: 99, k: Kind::File { path: "/etc/miapp/x.conf".into(), op: FileOp::Write, by: "vim".into(), user: Some(0), diff: "-a\n+b".into() } };
+        let mut ev = vec![ex(1000, 10, 1, "/usr/bin/miapp"), exit(60_000, 10, 0, 15), cfg(61_000), ex(62_000, 11, 1, "/usr/bin/miapp"), exit(62_500, 11, 1, 0)];
+        assert_eq!(run(ev.clone(), "miapp").best.unwrap().cause, "bad_config");
+        // Mismo cambio, pero después arrancó bien una vez.
+        ev.splice(3.., [ex(62_000, 11, 1, "/usr/bin/miapp"), exit(200_000, 11, 0, 0), ex(900_000, 12, 1, "/usr/bin/miapp"), exit(900_500, 12, 1, 0)]);
+        assert!(run(ev, "miapp").best.is_none());
+    }
+
+    #[test]
+    fn corte_de_luz() {
+        let st = |t, b: &str| Event { t, pid: 1, k: Kind::Start { version: String::new(), host: String::new(), kernel: String::new(), boot: b.into(), ebpf: true } };
+        let d = Data { events: vec![st(0, "a"), ex(1000, 10, 1, "/usr/bin/miapp"), st(100_000, "b")], ..Default::default() };
+        let r = Ctx::new(&d).why(None, None, 0, 200_000);
+        assert_eq!(r.best.unwrap().cause, "power_loss");
+    }
+}
