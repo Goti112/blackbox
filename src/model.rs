@@ -1,0 +1,100 @@
+//! Qué se graba. Los eventos son hechos; las métricas, series escalonadas:
+//! un punto vale hasta el siguiente y `GONE` marca que la serie desapareció.
+use serde::{Deserialize, Serialize};
+
+pub const GONE: i64 = i64::MIN;
+
+fn is_zero(v: &u32) -> bool { *v == 0 }
+fn no(v: &bool) -> bool { !*v }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Event {
+    pub t: i64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pid: u32,
+    #[serde(flatten)]
+    pub k: Kind,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Proc {
+    pub pid: u32,
+    pub ppid: u32,
+    pub comm: String,
+    pub cmd: String,
+    pub uid: u32,
+    /// Usuario que inició la sesión, aunque luego usara sudo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+    /// Inicio en ms epoch.
+    pub start: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Listener { pub port: u16, pub addr: String, pub pid: u32, pub comm: String }
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FileOp { Write, Create, Delete, Rename, Attr }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum Kind {
+    Start { version: String, host: String, kernel: String, boot: String, ebpf: bool },
+    Stop,
+    /// Foto completa al abrir cada segmento, para no depender de los anteriores.
+    Snapshot { procs: Vec<Proc>, listeners: Vec<Listener> },
+    Exec { #[serde(flatten)] p: ExecInfo },
+    Exit {
+        comm: String,
+        #[serde(default)] code: i32,
+        #[serde(default)] sig: i32,
+        /// Última ruta que no pudo abrir antes de acabar mal, con su errno.
+        #[serde(default, skip_serializing_if = "Option::is_none")] last_open: Option<(String, i32)>,
+        /// `false` si solo se sabe que desapareció (modo sin eBPF).
+        #[serde(default)] known: bool,
+    },
+    Signal { sig: i32, from: u32, from_comm: String, #[serde(default, skip_serializing_if = "no")] kernel: bool },
+    Oom { comm: String, by: u32 },
+    Listen { port: u16, addr: String, open: bool },
+    ConnFail { port: u16, addr: String, comm: String },
+    Err { errno: i32, call: String, comm: String, count: u32, #[serde(default, skip_serializing_if = "String::is_empty")] arg: String },
+    Write { mount: String, bytes: u64, #[serde(default, skip_serializing_if = "is_zero")] creates: u32, comm: String, #[serde(default, skip_serializing_if = "String::is_empty")] file: String },
+    File {
+        path: String,
+        op: FileOp,
+        #[serde(default, skip_serializing_if = "String::is_empty")] by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] user: Option<u32>,
+        #[serde(default, skip_serializing_if = "String::is_empty")] diff: String,
+    },
+    Unit { unit: String, state: String, #[serde(default, skip_serializing_if = "String::is_empty")] detail: String },
+    Log { src: String, prio: u8, msg: String },
+    Link { iface: String, up: bool },
+    /// El reloj del sistema saltó `delta` ms.
+    Clock { delta: i64 },
+    Dropped { n: u64 },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ExecInfo {
+    pub ppid: u32,
+    pub comm: String,
+    pub cmd: String,
+    pub uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unit: String,
+    pub start: i64,
+}
+
+impl ExecInfo {
+    pub fn proc(&self, pid: u32) -> Proc {
+        Proc {
+            pid, ppid: self.ppid, comm: self.comm.clone(), cmd: self.cmd.clone(),
+            uid: self.uid, login: self.login, unit: self.unit.clone(), start: self.start,
+        }
+    }
+}
