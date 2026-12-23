@@ -503,7 +503,7 @@ impl<'a> Ctx<'a> {
         let name = label(&l.p);
         if matches!(l.sig, 4 | 6 | 7 | 8 | 11 | 31) {
             let sig = sig_name(l.sig);
-            let mut steps = vec![Step { t, text: tr!("{name} cae con {sig}", "{name} crashes with {sig}") }];
+            let mut steps = vec![];
             if let Some(e) = self.events(t - 1000, t + 1500).iter().find(|e| matches!(&e.k, Kind::Log { src, msg, .. } if src == "kernel" && msg.contains(&format!("[{}]", l.p.pid)))) {
                 steps.push(self.log_step(e));
             }
@@ -1002,6 +1002,10 @@ impl<'a> Ctx<'a> {
         let mut c = if best.score >= 0.85 { Confidence::High } else if best.score >= 0.65 { Confidence::Medium } else { Confidence::Low };
         if f.first().is_some_and(|o| best.score - o.score < 0.03 && o.cause != best.cause) && c == Confidence::High {
             c = Confidence::Medium;
+        }
+        // Con una causa clara, las conjeturas flojas solo despistan.
+        if c == Confidence::High {
+            f.retain(|x| x.score >= 0.8);
         }
         rep.confidence = Some(c);
         rep.best = Some(best);
