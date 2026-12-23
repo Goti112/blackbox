@@ -1,0 +1,21 @@
+[package]
+name = "blackbox"
+version = "0.1.0"
+edition = "2021"
+description = "Caja negra para servidores Linux: rebobina y averigua qué pasó"
+license = "GPL-2.0-only"
+rust-version = "1.85"
+
+[dependencies]
+aya = "0.14"
+clap = { version = "4.5", features = ["derive"] }
+crc32fast = "1.4"
+libc = "0.2"
+lz4_flex = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
