@@ -2,6 +2,7 @@
 //! devuelve `Option` y lo que falta, falta.
 use crate::model::{Listener, Proc};
 use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::fs;
 use std::sync::OnceLock;
 
@@ -84,11 +85,36 @@ pub fn unit_of(cg: &str) -> String {
     String::new()
 }
 fn container_name(id: &str) -> String {
-    let name = fs::read(format!("/var/lib/docker/containers/{id}/config.v2.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| Some(v["Name"].as_str()?.trim_start_matches('/').to_string()));
-    format!("docker:{}", name.unwrap_or_else(|| id[..12].to_string()))
+    use std::sync::Mutex;
+    static KNOWN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = known.get(id) {
+        return format!("docker:{n}");
+    }
+    match docker_name(id).or_else(|| podman_name(id)) {
+        Some(n) => {
+            if known.len() > 4096 {
+                known.clear();
+            }
+            known.insert(id.into(), n.clone());
+            format!("docker:{n}")
+        }
+        None => format!("docker:{}", &id[..12]),
+    }
+}
+fn docker_name(id: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(format!("/var/lib/docker/containers/{id}/config.v2.json")).ok()?).ok()?;
+    Some(v["Name"].as_str()?.trim_start_matches('/').to_string())
+}
+/// Podman guarda una lista por usuario: la de root y la de cada uno en su casa.
+fn podman_name(id: &str) -> Option<String> {
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let homes = passwd.lines().filter_map(|l| l.split(':').nth(5)).filter(|h| h.len() > 1).map(|h| format!("{h}/.local/share"));
+    std::iter::once("/var/lib".to_string()).chain(homes).find_map(|d| {
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(format!("{d}/containers/storage/overlay-containers/containers.json")).ok()?).ok()?;
+        let c = v.as_array()?.iter().find(|c| c["id"].as_str() == Some(id))?;
+        Some(c["names"][0].as_str()?.to_string())
+    })
 }
 
 pub fn read_proc(pid: u32, st: &Stat) -> Proc {
