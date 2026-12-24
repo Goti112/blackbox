@@ -419,6 +419,7 @@ mod tests {
         assert_eq!(unit_of("0::/user.slice/user-1000.slice/session-3.scope"), "session-3.scope");
         let id = "a".repeat(64);
         assert_eq!(unit_of(&format!("0::/system.slice/docker-{id}.scope")), "docker:aaaaaaaaaaaa");
+        assert_eq!(unit_of(&format!("0::/machine.slice/libpod-{id}.scope/container")), "docker:aaaaaaaaaaaa");
         assert_eq!(unit_of("0::/"), "");
     }
     #[test]

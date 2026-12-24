@@ -46,7 +46,8 @@ struct file { struct inode *f_inode; } CORE;
 struct fdtable { unsigned int max_fds; struct file **fd; } CORE;
 struct files_struct { struct fdtable *fdt; } CORE;
 struct kernfs_node { const char *name; } CORE;
-struct cgroup { struct kernfs_node *kn; } CORE;
+struct cgroup_subsys_state { struct cgroup_subsys_state *parent; } CORE;
+struct cgroup { struct cgroup_subsys_state self; struct kernfs_node *kn; } CORE;
 struct css_set { struct cgroup *dfl_cgrp; } CORE;
 struct ns_common { unsigned int inum; } CORE;
 struct net { struct ns_common ns; } CORE;
@@ -190,16 +191,27 @@ INLINE void fill_task(struct event *e, struct task_struct *t) {
 
 // Se toma aquí porque un servicio que falla al arrancar vive milisegundos: cuando
 // el grabador mirase /proc ya no estaría.
-INLINE void fill_cgroup(struct event *e, struct task_struct *t) {
-    struct css_set *cs = 0;
-    struct cgroup *c = 0;
+INLINE void cgroup_name(struct event *e, struct cgroup *c) {
     struct kernfs_node *kn = 0;
     const char *name = 0;
-    READ(cs, t->cgroups);
-    if (cs) READ(c, cs->dfl_cgrp);
     if (c) READ(kn, c->kn);
     if (kn) READ(name, kn->name);
     if (name) bpf_probe_read_kernel_str(e->cg, sizeof(e->cg), name);
+}
+
+INLINE void fill_cgroup(struct event *e, struct task_struct *t) {
+    struct css_set *cs = 0;
+    struct cgroup *c = 0;
+    struct cgroup_subsys_state *up = 0;
+    READ(cs, t->cgroups);
+    if (cs) READ(c, cs->dfl_cgrp);
+    cgroup_name(e, c);
+    // Podman con crun: libpod-<id>.scope/container. El nombre útil es el de arriba.
+    static const char sub[] = "container";
+    for (int i = 0; i < (int)sizeof(sub); i++)
+        if (e->cg[i] != sub[i]) return;
+    READ(up, c->self.parent);
+    cgroup_name(e, (struct cgroup *)up); // self es el primer campo de cgroup
 }
 
 INLINE void fill_net(struct event *e, struct net *n) {
