@@ -34,7 +34,11 @@ struct Entry { p: Proc, dead: Option<Instant>, fd_max: i64 }
 struct Recorder {
     w: Writer,
     procs: HashMap<u32, Entry>,
-    listeners: HashMap<(u16, String), Listener>,
+    listeners: Vec<Listener>,
+    /// Hasta cuándo pudo ver el recorrido inicial lo mismo que cuentan las sondas.
+    scanned: i64,
+    host: String,
+    told_full: bool,
     probes: Option<Probes>,
     users: Vec<(u32, String)>,
     conn: Option<ProcConn>,
@@ -91,7 +95,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
 
     let ebpf_on = probes.is_some();
     let mut r = Recorder {
-        w, probes, users: Default::default(), conn, fsw, procs: HashMap::new(), listeners: HashMap::new(), mounts: procfs::mounts(),
+        w, probes, users: Default::default(), conn, fsw, procs: HashMap::new(), listeners: vec![], scanned: 0, host: read1("/proc/sys/kernel/hostname"), told_full: false, mounts: procfs::mounts(),
         written: HashMap::new(), io_prev: HashMap::new(), links: procfs::links(), dropped: 0, me: std::process::id(),
     };
     if !cfg.quiet {
@@ -103,7 +107,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     }
     let start = Event { t: began, pid: r.me, k: Kind::Start {
         version: env!("CARGO_PKG_VERSION").into(),
-        host: read1("/proc/sys/kernel/hostname"),
+        host: r.host.clone(),
         kernel: read1("/proc/sys/kernel/osrelease"),
         boot: read1("/proc/sys/kernel/random/boot_id"),
         ebpf: ebpf_on,
@@ -132,9 +136,8 @@ impl Recorder {
                 self.procs.insert(pid, Entry { p, dead: None, fd_max: procfs::fd_limit(pid).unwrap_or(0) });
             }
         }
-        for l in procfs::listeners() {
-            self.listeners.insert((l.port, l.addr.clone()), l);
-        }
+        self.listeners = procfs::listeners();
+        self.scanned = now_ms();
         // Lo ya escrito antes de empezar no cuenta.
         if self.probes.is_none() {
             self.poll_io(now_ms(), true);
@@ -144,8 +147,8 @@ impl Recorder {
 
     fn snapshot(&mut self) {
         let procs = self.procs.values().filter(|e| e.dead.is_none()).map(|e| e.p.clone()).collect();
-        let listeners = self.listeners.values().cloned().collect();
-        self.ev(now_ms(), 0, Kind::Snapshot { procs, listeners });
+        let listeners = self.listeners.clone();
+        self.ev(now_ms(), 0, Kind::Snapshot { procs, listeners, host: self.host.clone() });
         self.users = crate::util::local_users();
         self.ev(now_ms(), 0, Kind::Users { names: self.users.clone() });
     }
@@ -170,7 +173,7 @@ impl Recorder {
                 self.tick(&mut rates, dt, round, rx);
                 round += 1;
                 let now = now_ms();
-                if self.w.flush(now) && self.w.rotate(now).is_ok() {
+                if self.w.flush(now) && self.w.rotate(now).unwrap_or(false) {
                     self.snapshot();
                 }
             }
@@ -298,7 +301,9 @@ impl Recorder {
                 }
             }
             ebpf::EXEC => {
-                let mut cmd = crate::redact::args(&procfs::split_args(&r.data[..(r.n as usize).min(255)]));
+                let args = procfs::split_args(&r.data[..(r.n as usize).min(255)]);
+                // La sonda copia 255 bytes como mucho: lo último puede estar a medias.
+                let mut cmd = if r.n >= 255 { crate::redact::args_cut(&args) } else { crate::redact::args(&args) };
                 if cmd.is_empty() {
                     cmd = r.comm();
                 }
@@ -345,17 +350,15 @@ impl Recorder {
                 let addr = r.ip();
                 if r.a == 2 {
                     let comm = self.procs.get(&r.pid).map_or_else(|| r.comm(), |e| e.p.comm.clone());
-                    self.ev(t, r.pid, Kind::ConnFail { port: r.dport, addr, comm });
+                    self.ev(t, r.pid, Kind::ConnFail { port: r.dport, addr, comm, ns: r.netns });
                 } else {
                     let open = r.b == LISTEN;
-                    let key = (r.sport, addr.clone());
-                    let pid = if open {
-                        self.listeners.insert(key, Listener { port: r.sport, addr: addr.clone(), pid: r.pid, comm: r.comm() });
-                        r.pid
-                    } else {
-                        self.listeners.remove(&key).map_or(r.pid, |l| l.pid)
-                    };
-                    self.ev(t, pid, Kind::Listen { port: r.sport, addr, open });
+                    let l = Listener { port: r.sport, addr: addr.clone(), pid: r.pid, comm: r.comm(), ns: r.netns };
+                    // Abierta mientras se hacía el recorrido inicial: ya está contada.
+                    let known = open && t <= self.scanned && self.listeners.contains(&l);
+                    let gone = if known { None } else { crate::world::apply_listen(&mut self.listeners, l, open) };
+                    let pid = gone.map_or(r.pid, |l| l.pid);
+                    self.ev(t, pid, Kind::Listen { port: r.sport, addr, open, ns: r.netns });
                 }
             }
             ebpf::ERR => {
@@ -364,7 +367,7 @@ impl Recorder {
                     // Escritura fallida: la ruta del disco afectado.
                     self.mounts.iter().find(|m| m.dev == r.dev()).map_or_else(String::new, |m| m.path.clone())
                 } else { r.text() };
-                self.ev(t, r.pid, Kind::Err { errno: r.a, call, comm: r.comm(), count: r.n, arg });
+                self.ev(t, r.pid, Kind::Err { errno: r.a, call, comm: r.comm(), count: r.n, arg, ns: r.netns });
             }
             _ => {}
         }
@@ -439,9 +442,16 @@ impl Recorder {
             }
             self.links = l;
         }
-        if !self.fsw.has_author() && round.is_multiple_of(5) {
-            let c = self.fsw.rescan();
+        if slow {
+            let mut c = self.fsw.recheck();
+            if !self.fsw.has_author() {
+                c.extend(self.fsw.rescan());
+            }
             self.file_changes(c);
+            if self.fsw.full_up && !std::mem::replace(&mut self.told_full, true) {
+                let msg = "demasiados archivos que vigilar: se dejan de seguir los que hace más que no se usan".into();
+                self.ev(now, 0, Kind::Log { src: "blackbox".into(), prio: 4, msg });
+            }
         }
         let d = self.probes.as_ref().map_or(0, Probes::dropped);
         if d > self.dropped {
@@ -497,16 +507,17 @@ impl Recorder {
     }
 
     fn poll_listeners(&mut self, now: i64) {
-        let new: HashMap<_, _> = procfs::listeners().into_iter().map(|l| ((l.port, l.addr.clone()), l)).collect();
-        for (k, l) in &new {
-            if !self.listeners.contains_key(k) {
-                self.ev(now, l.pid, Kind::Listen { port: l.port, addr: l.addr.clone(), open: true });
-            }
+        // Un socket heredado puede cambiar de dueño aparente: aquí no cuenta el PID.
+        let has = |v: &[Listener], l: &Listener| v.iter().any(|x| (x.port, x.ns, &x.addr) == (l.port, l.ns, &l.addr));
+        let mut new = procfs::listeners();
+        new.sort_by(|a, b| (a.port, a.ns, &a.addr, a.pid).cmp(&(b.port, b.ns, &b.addr, b.pid)));
+        new.dedup_by(|a, b| (a.port, a.ns, &a.addr) == (b.port, b.ns, &b.addr));
+        let old = std::mem::take(&mut self.listeners);
+        for l in new.iter().filter(|l| !has(&old, l)) {
+            self.ev(now, l.pid, Kind::Listen { port: l.port, addr: l.addr.clone(), open: true, ns: l.ns });
         }
-        for (k, l) in std::mem::take(&mut self.listeners) {
-            if !new.contains_key(&k) {
-                self.ev(now, l.pid, Kind::Listen { port: l.port, addr: l.addr, open: false });
-            }
+        for l in old.iter().filter(|l| !has(&new, l)) {
+            self.ev(now, l.pid, Kind::Listen { port: l.port, addr: l.addr.clone(), open: false, ns: l.ns });
         }
         self.listeners = new;
     }
