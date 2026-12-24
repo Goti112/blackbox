@@ -387,7 +387,7 @@ mod tests {
             eprintln!("sin fanotify: {}", w.why_poll);
             return;
         }
-        let mut go = |w: &mut Watcher| {
+        let go = |w: &mut Watcher| {
             std::thread::sleep(std::time::Duration::from_millis(20));
             let v = if poll { w.rescan() } else { w.poll() };
             v.into_iter().map(|c| (c.path.rsplit('/').next().unwrap().to_string(), c.op, c.diff, c.pid)).collect::<Vec<_>>()

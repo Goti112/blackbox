@@ -65,7 +65,7 @@ pub fn split_args(b: &[u8]) -> Vec<String> {
 pub fn unit(pid: u32) -> Option<String> {
     Some(unit_of(&fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?))
 }
-fn unit_of(cg: &str) -> String {
+pub fn unit_of(cg: &str) -> String {
     for line in cg.lines() {
         let path = line.splitn(3, ':').nth(2).unwrap_or("");
         for part in path.rsplit('/') {

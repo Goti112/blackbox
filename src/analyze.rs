@@ -84,6 +84,10 @@ pub fn label(p: &Proc) -> String {
         }
     }
     if a.first().is_some_and(|x| is_interp(x)) {
+        // python3 -c '…' no tiene más nombre que el del intérprete.
+        if a.get(1).is_some_and(|x| matches!(*x, "-c" | "-e")) && !base(a[0]).ends_with("sh") {
+            return base(a[0]).to_string();
+        }
         if a.get(1).is_some_and(|x| *x == "-c") {
             // sh -c 'orden larga': la primera palabra que diga algo.
             return a[2..].iter().find(|x| x.len() > 2 && !x.contains('=') && !x.starts_with('-') && !is_interp(x) && !matches!(**x, "exec" | "cd" | "test" | "command" | "&&"))
@@ -217,6 +221,8 @@ impl<'a> Ctx<'a> {
     fn job(&self, pid: u32, t: i64) -> Option<&Life> { self.job_of(self.w.get(pid, t)?, t) }
 
     fn job_of<'b>(&'b self, first: &'b Life, t: i64) -> Option<&'b Life> {
+        // El padre, como era en vida del hijo: después bash puede haber hecho exec de otra cosa.
+        let t = first.end.map_or(t, |e| t.min(e - 1)).max(first.p.start);
         let mut chain = vec![first];
         chain.extend(self.w.ancestors(first.p.ppid, t));
         let mut best = first;
@@ -1149,6 +1155,9 @@ impl<'a> Ctx<'a> {
             mk("reboot", 0.95, tr!("{u} la reinició con «{c}»", "{u} rebooted it with “{c}”"), c, steps)
         } else if let Some(p) = panic {
             mk("kernel_panic", 0.88, tr!("fallo del kernel", "kernel failure"), "kernel".into(), vec![self.log_step(p)])
+        } else if clean && self.w.lives.iter().any(|l| l.p.start > last - 20_000 && l.p.start <= last + 1000 && ((l.p.comm == "systemctl" && mentions(&l.p.cmd, "blackbox")) || mentions(&l.p.cmd, "blackbox uninstall") || mentions(&l.p.cmd, "blackbox install"))) {
+            rep.notes.push(tr!("El grabador se había parado a mano antes: no sé qué pasó después.", "The recorder had been stopped by hand before: I do not know what happened next."));
+            vec![]
         } else if clean {
             mk("reboot", 0.7, tr!("apagado ordenado, sin orden visible (¿botón, hipervisor?)", "orderly shutdown with no visible command (button, hypervisor?)"), String::new(), vec![])
         } else {

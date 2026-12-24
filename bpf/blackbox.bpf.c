@@ -30,6 +30,7 @@ static struct task_struct *(*bpf_get_current_task_btf)(void) = (void *)158;
 static long (*bpf_probe_read_user)(void *, u32, const void *) = (void *)112;
 static long (*bpf_probe_read_kernel)(void *, u32, const void *) = (void *)113;
 static long (*bpf_probe_read_user_str)(void *, u32, const void *) = (void *)114;
+static long (*bpf_probe_read_kernel_str)(void *, u32, const void *) = (void *)115;
 static void *(*bpf_ringbuf_reserve)(void *, u64, u64) = (void *)131;
 static void (*bpf_ringbuf_submit)(void *, u64) = (void *)132;
 
@@ -44,6 +45,9 @@ struct inode { u16 i_mode; struct super_block *i_sb; } CORE;
 struct file { struct inode *f_inode; } CORE;
 struct fdtable { unsigned int max_fds; struct file **fd; } CORE;
 struct files_struct { struct fdtable *fdt; } CORE;
+struct kernfs_node { const char *name; } CORE;
+struct cgroup { struct kernfs_node *kn; } CORE;
+struct css_set { struct cgroup *dfl_cgrp; } CORE;
 struct task_struct {
     int tgid;
     int exit_code;
@@ -52,6 +56,7 @@ struct task_struct {
     struct mm_struct *mm;
     struct files_struct *files;
     struct kuid loginuid;
+    struct css_set *cgroups;
 } CORE;
 #if defined(__TARGET_ARCH_x86)
 struct pt_regs { unsigned long r10, dx, si, di, orig_ax; } CORE;
@@ -78,13 +83,13 @@ struct pt_regs { unsigned long r10, dx, si, di, orig_ax; } CORE;
 #define NR_execve 59
 #define NR_bind 49
 #elif defined(__TARGET_ARCH_arm64)
-struct pt_regs { u64 regs[31]; s32 syscallno; } CORE;
+struct pt_regs { u64 regs[31]; u64 orig_x0; s32 syscallno; } CORE;
 #define ARG4(r) (r)->regs[3]
 #define SYSCALL_NR(d, r) d = (r)->syscallno
 #define NR_clone 220
 #define NR_clone3 435
 #define NR_fork -2
-#define ARG1(r) (r)->regs[0]
+#define ARG1(r) (r)->orig_x0 // x0 ya contiene el valor devuelto
 #define ARG2(r) (r)->regs[1]
 #define ARG3(r) (r)->regs[2]
 #define NR_write 64
@@ -123,6 +128,7 @@ struct event {
     u8 addr[16];
     char comm[16];
     char data[256]; // cmdline (separada por \0) o ruta
+    char cg[80];    // último tramo del cgroup: nginx.service, docker-<id>.scope
 };
 
 struct { __uint(type, MAP_RINGBUF); __uint(max_entries, 4 << 20); } EVENTS SEC(".maps");
@@ -154,6 +160,7 @@ INLINE struct event *ev_new(u32 kind) {
     }
     __builtin_memset(e, 0, __builtin_offsetof(struct event, data));
     e->data[0] = 0;
+    e->cg[0] = 0; // el anillo reutiliza memoria: que no queden restos
     e->ts = bpf_ktime_get_ns();
     e->kind = kind;
     e->pid = bpf_get_current_pid_tgid() >> 32;
@@ -171,12 +178,27 @@ INLINE void fill_task(struct event *e, struct task_struct *t) {
         READ(e->loginuid, t->loginuid.val);
 }
 
+// Se toma aquí porque un servicio que falla al arrancar vive milisegundos: cuando
+// el grabador mirase /proc ya no estaría.
+INLINE void fill_cgroup(struct event *e, struct task_struct *t) {
+    struct css_set *cs = 0;
+    struct cgroup *c = 0;
+    struct kernfs_node *kn = 0;
+    const char *name = 0;
+    READ(cs, t->cgroups);
+    if (cs) READ(c, cs->dfl_cgrp);
+    if (c) READ(kn, c->kn);
+    if (kn) READ(name, kn->name);
+    if (name) bpf_probe_read_kernel_str(e->cg, sizeof(e->cg), name);
+}
+
 SEC("tracepoint/sched/sched_process_exec")
 int bb_exec(void *ctx) {
     struct event *e = ev_new(EV_EXEC);
     if (!e) return 0;
     struct task_struct *t = (void *)bpf_get_current_task();
     fill_task(e, t);
+    fill_cgroup(e, t);
     struct mm_struct *mm = 0;
     unsigned long a = 0, z = 0;
     READ(mm, t->mm);
@@ -206,6 +228,7 @@ int bb_exit(void *ctx) {
     struct event *e = ev_new(EV_EXIT);
     if (e) {
         fill_task(e, t);
+        fill_cgroup(e, t);
         e->a = code;
         struct lastopen *lo = code ? bpf_map_lookup_elem(&LASTOPEN, &pid) : 0;
         if (lo) {

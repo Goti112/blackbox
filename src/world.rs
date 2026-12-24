@@ -93,6 +93,9 @@ impl World {
         if let Some(l) = self.by_pid.get(&p.pid).and_then(|v| v.last()).map(|i| &mut self.lives[*i]) {
             if l.end.is_none() {
                 if l.p.cmd == p.cmd && (l.p.start - p.start).abs() < 3000 {
+                    if l.p.unit.is_empty() {
+                        l.p.unit = p.unit; // ahora sí consta su unidad
+                    }
                     return; // el mismo, visto otra vez
                 }
                 l.end = Some(t.min(p.start.max(l.p.start)));

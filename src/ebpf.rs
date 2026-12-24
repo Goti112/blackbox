@@ -35,6 +35,7 @@ pub struct Raw {
     pub addr: [u8; 16],
     pub comm: [u8; 16],
     pub data: [u8; 256],
+    pub cg: [u8; 80],
 }
 
 impl Raw {
