@@ -715,6 +715,26 @@ impl<'a> Ctx<'a> {
             return;
         }
 
+        // El propio lanzador del contenedor, que no encontró qué ejecutar dentro.
+        if l.p.unit.starts_with("docker:") && l.code != 0 && (l.p.cmd.starts_with("runc init") || l.p.cmd.contains("/exe init") || l.p.comm.starts_with("runc")) {
+            let name = label(&l.p);
+            // Lo que ese lanzador no pudo abrir engaña. El código con que acaba la
+            // orden que creó el contenedor, no.
+            let order = self.w.lives.iter().rev().find(|x| matches!(x.p.comm.as_str(), "docker" | "podman") && x.p.start <= t && x.end.is_some_and(|z| z >= t - 1000 && z < t + 15_000)
+                && matches!(x.code, 125..=127) && x.p.cmd.split([' ', '=']).any(|a| a == name));
+            let mut steps = vec![];
+            if let Some(o) = order {
+                let (cmd, u, c) = (clip(&o.p.cmd, 100), user_name(o.p.login.unwrap_or(o.p.uid)), o.code);
+                steps.push(Step { t: o.p.start, text: tr!("{u} ejecuta «{cmd}», que acaba con código {c}", "{u} runs “{cmd}”, which exits with code {c}") });
+            }
+            out.push(match order.map(|o| o.code) {
+                Some(127) => Finding { cause: "file_missing", score: 0.9, title: tr!("el contenedor {name} no arranca: su imagen no contiene el programa pedido", "container {name} does not start: its image lacks the requested program"), culprit: name, steps },
+                Some(126) => Finding { cause: "permissions", score: 0.9, title: tr!("el contenedor {name} no arranca: el programa pedido no se puede ejecutar", "container {name} does not start: the requested program cannot be executed"), culprit: name, steps },
+                _ => Finding { cause: "app_error", score: 0.7, title: tr!("el contenedor {name} no llegó a arrancar", "container {name} failed to start"), culprit: name, steps },
+            });
+            return;
+        }
+
         // systemd no pudo ejecutar el programa
         for e in logs.iter().rev() {
             let Kind::Log { msg, .. } = &e.k else { continue };
