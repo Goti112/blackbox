@@ -410,8 +410,7 @@ fn at(dir: &Path, t: i64, top: usize, json: bool) -> Result<(), String> {
 fn status(dir: &Path) -> Result<(), String> {
     let i = store::info(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (Some(a), Some(b)) = (i.t0, i.t1) else { return Err(tr!("la grabación está vacía", "the recording is empty")) };
-    let now = now_ms();
-    let live = now - b < 70_000;
+    let live = store::recording(dir);
     println!("{}", if live { style("32", &tr!("● grabando", "● recording")) } else { style("31", &tr!("○ parado (último dato: {})", "○ stopped (last data: {})", fmt_full(b))) });
     println!("{}", tr!("  desde {} ({})", "  since {} ({})", fmt_full(a), fmt_dur(b - a)));
     println!("{}", tr!("  {} en {} segmentos", "  {} in {} segments", fmt_bytes(i.bytes as i64), i.segments));

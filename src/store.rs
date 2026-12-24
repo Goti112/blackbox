@@ -631,6 +631,13 @@ fn seal(dir: &Path, n: u64) -> io::Result<()> {
 }
 
 /// Copia a `out` los segmentos que cubren el rango, para llevárselos a otra máquina.
+/// ¿Hay ahora mismo alguien grabando aquí? Lo dice el cerrojo, que el kernel
+/// suelta aunque el grabador muera de golpe.
+pub fn recording(dir: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    File::open(dir.join("lock")).is_ok_and(|f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0)
+}
+
 pub fn export(dir: &Path, out: &Path, t0: i64, t1: i64) -> io::Result<usize> {
     let mut d = load(dir, t0, t1, &|_| true)?;
     if d.events.is_empty() && d.series.is_empty() {

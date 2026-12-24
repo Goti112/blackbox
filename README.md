@@ -65,7 +65,7 @@ Disco o inodos llenos, falta de memoria (y si el muerto era inocente), señales 
 
 Las dos primeras filas miden averías que las reglas no habían visto; la tercera no, porque los fallos se corrigieron después. Tras el segundo conjunto se arreglaron también errores del grabador. **Los escenarios los escribió quien escribió las reglas**, así que en tu servidor espera menos. Las primeras ejecuciones están en `bench/reserva-1.json` y `bench/reserva2-1.json`.
 
-Además se probó en Ubuntu 24.04 (kernel 6.8, x86_64 y ARM64 emulados) con systemd, nginx, redis, cron, reinicios y cortes de corriente.
+Además se probó en Ubuntu 24.04 (kernel 6.8, x86_64 y ARM64 emulados) con systemd, nginx, redis y cron. En x86_64, también con Docker, reinicios y cortes de corriente.
 
 ## Cuánto cuesta
 
@@ -81,7 +81,7 @@ Medido en una máquina virtual de 4 núcleos:
 - **Secretos.** Tapa contraseñas y claves por el nombre, y no guarda el contenido de archivos privados (`.env`, `*.key`, los que no son legibles por todos). Es una red de seguridad, no una garantía: revisa un informe antes de compartirlo. `bench/secretos.sh` lo comprueba.
 - **Sin eBPF** (kernel sin BTF o contenedor sin permisos) usa el proc connector y `/proc`: ve quién muere, pero no quién envió la señal ni qué llamada falló.
 - **Una sola máquina.** Si la causa está en otro servidor, solo verás que no se pudo conectar.
-- **Contenedores.** Reconoce los nombres de Docker, pero no se ha probado con Docker real.
+- **Contenedores.** Probado con Docker 29 y seis averías distintas (`bench/docker.sh`); no con Podman ni Kubernetes. Cuando un contenedor pierde a otro, solo lo nombra si era el único que atendía ese puerto.
 - La lógica interna de un programa no se ve: si falla por un bug propio, enseña su último error con confianza baja.
 - Un corte de luz, un reset y un kernel colgado se ven igual.
 
