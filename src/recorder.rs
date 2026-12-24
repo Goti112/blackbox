@@ -220,7 +220,12 @@ impl Recorder {
         out.join(" ← ")
     }
 
-    fn unit_for(&self, pid: u32, ppid: u32) -> String {
+    fn unit_for(&self, r: &Raw) -> String {
+        let (pid, ppid) = (r.pid, r.ppid);
+        let k = procfs::unit_of(&format!("0::/{}", ebpf::cstr(&r.cg)));
+        if !k.is_empty() {
+            return k;
+        }
         procfs::unit(pid).unwrap_or_else(|| self.procs.get(&ppid).map_or_else(String::new, |e| e.p.unit.clone()))
     }
 
@@ -286,14 +291,23 @@ impl Recorder {
                 if cmd.is_empty() {
                     cmd = r.comm();
                 }
-                let unit = self.unit_for(r.pid, r.ppid);
+                let unit = self.unit_for(r);
                 self.learn(t, Proc { pid: r.pid, ppid: r.ppid, comm: r.comm(), cmd, uid: r.uid, login: r.login(), unit, start: t });
             }
             ebpf::EXIT => {
+                // Si dos hilos mueren a la vez, ambos se creen el último y avisan los dos.
+                if self.procs.get(&r.pid).is_some_and(|e| e.dead.is_some_and(|d| d.elapsed() < Duration::from_millis(500)) && (r.ppid == 0 || e.p.ppid == r.ppid)) {
+                    return;
+                }
                 if self.conn.is_none() {
                     self.known(r, t);
                 } else if self.procs.get(&r.pid).is_none_or(|e| e.dead.is_some()) {
                     return; // vivió menos que nuestro sondeo
+                }
+                // systemd lanza el proceso y luego lo mete en su unidad: puede no constar aún.
+                let unit = procfs::unit_of(&format!("0::/{}", ebpf::cstr(&r.cg)));
+                if let Some(p) = self.procs.get(&r.pid).filter(|e| e.p.unit.is_empty() && !unit.is_empty()).map(|e| e.p.clone()) {
+                    self.learn(t, Proc { unit, ..p });
                 }
                 let comm = if self.conn.is_some() { self.procs[&r.pid].p.comm.clone() } else { r.comm() };
                 let (sig, code) = (r.a & 0x7f, (r.a >> 8) & 0xff);
