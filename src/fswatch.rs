@@ -25,10 +25,15 @@ pub struct Watcher {
     fd: Option<RawFd>,
     pub why_poll: String,
     dirs: HashMap<Vec<u8>, PathBuf>, // handle → ruta
-    watched: HashSet<PathBuf>,
+    /// Con el identificador del directorio marcado: la marca es suya, no de la ruta.
+    watched: HashMap<PathBuf, Option<Vec<u8>>>,
     /// Directorios donde interesa todo. En el resto, solo `files`.
     full: Vec<PathBuf>,
-    files: HashSet<PathBuf>,
+    files: HashMap<PathBuf, u64>, // → último uso, para saber cuál soltar
+    seq: u64,
+    max: usize,
+    /// Se ha dejado de vigilar algo por falta de hueco.
+    pub full_up: bool,
     base: HashMap<PathBuf, Base>,
 }
 
@@ -48,7 +53,8 @@ impl Watcher {
         let mut w = Watcher {
             fd: (fd >= 0).then_some(fd),
             why_poll: if fd < 0 { io::Error::last_os_error().to_string() } else { String::new() },
-            dirs: HashMap::new(), watched: HashSet::new(), full: roots.to_vec(), files: HashSet::new(), base: HashMap::new(),
+            dirs: HashMap::new(), watched: HashMap::new(), full: roots.to_vec(), files: HashMap::new(), base: HashMap::new(),
+            seq: 0, max: MAX_DIRS, full_up: false,
         };
         for r in roots {
             w.add_tree(r, 0);
@@ -76,16 +82,24 @@ impl Watcher {
 
     /// Vigila un archivo suelto (script de cron, configuración en la línea de órdenes…).
     pub fn add_file(&mut self, p: &Path) {
-        if !p.is_absolute() || noise(p) || self.files.contains(p) || self.is_full(p) || self.files.len() >= MAX_DIRS {
+        self.seq += 1;
+        if let Some(used) = self.files.get_mut(p) {
+            *used = self.seq;
+            return;
+        }
+        if !p.is_absolute() || noise(p) || self.is_full(p) {
             return;
         }
         let skip = ["/proc", "/sys", "/dev", "/run", "/usr/lib", "/lib"];
         if skip.iter().any(|s| p.starts_with(s)) || !fs::metadata(p).is_ok_and(|m| m.is_file()) {
             return;
         }
+        if self.files.len() >= self.max {
+            self.evict();
+        }
         if let Some(d) = p.parent() {
             if self.mark(d) {
-                self.files.insert(p.into());
+                self.files.insert(p.into(), self.seq);
                 self.remember(p);
             }
         }
@@ -94,25 +108,103 @@ impl Watcher {
     fn is_full(&self, p: &Path) -> bool { self.full.iter().any(|r| p.starts_with(r)) }
 
     fn mark(&mut self, dir: &Path) -> bool {
-        if self.watched.contains(dir) {
+        if self.watched.contains_key(dir) {
             return true;
         }
-        if self.watched.len() >= MAX_DIRS || !dir.is_dir() {
+        if !dir.is_dir() {
             return false;
         }
+        if self.watched.len() >= self.max && !self.evict() {
+            self.full_up = true;
+            return false;
+        }
+        let handle = cpath(dir).as_ref().and_then(handle_of);
         if let Some(fd) = self.fd {
             let Some(c) = cpath(dir) else { return false };
             let ok = unsafe { libc::fanotify_mark(fd, libc::FAN_MARK_ADD | libc::FAN_MARK_ONLYDIR, MASK, libc::AT_FDCWD, c.as_ptr()) } == 0;
-            match (ok, handle_of(&c)) {
-                (true, Some(h)) => { self.dirs.insert(h, dir.into()); }
+            match (ok, &handle) {
+                (true, Some(h)) => { self.dirs.insert(h.clone(), dir.into()); }
                 _ => {
                     // Un sistema de archivos sin soporte no debe apagar el resto.
                     self.why_poll = format!("{}: {}", dir.display(), io::Error::last_os_error());
                 }
             }
         }
-        self.watched.insert(dir.into());
+        self.watched.insert(dir.into(), handle);
         true
+    }
+
+    /// Hace sitio: primero lo que ya no existe; si no hay, lo que hace más que no se usa.
+    fn evict(&mut self) -> bool {
+        let before = self.files.len();
+        let mut out: Vec<PathBuf> = self.files.keys().filter(|p| !p.exists()).cloned().collect();
+        if out.is_empty() && before > 0 {
+            let mut v: Vec<(u64, PathBuf)> = self.files.iter().map(|(p, n)| (*n, p.clone())).collect();
+            v.sort_unstable();
+            v.truncate(before / 8 + 1);
+            out = v.into_iter().map(|x| x.1).collect();
+            self.full_up = true;
+        }
+        for p in &out {
+            self.files.remove(p);
+            self.base.remove(p);
+        }
+        let used: HashSet<PathBuf> = self.files.keys().filter_map(|p| p.parent().map(Path::to_path_buf)).collect();
+        let idle: Vec<PathBuf> = self.watched.keys().filter(|d| !self.is_full(d) && !used.contains(*d)).cloned().collect();
+        for d in &idle {
+            if let (Some(fd), Some(c)) = (self.fd, cpath(d)) {
+                unsafe { libc::fanotify_mark(fd, libc::FAN_MARK_REMOVE | libc::FAN_MARK_ONLYDIR, MASK, libc::AT_FDCWD, c.as_ptr()) };
+            }
+            if let Some(Some(h)) = self.watched.remove(d) {
+                self.dirs.remove(&h);
+            }
+        }
+        !out.is_empty() || !idle.is_empty()
+    }
+
+    /// La ruta ya no es el directorio que se marcó: ni ella ni lo que colgaba de ella.
+    fn forget_tree(&mut self, dir: &Path) {
+        self.watched.retain(|d, _| !d.starts_with(dir));
+        self.dirs.retain(|_, d| !d.starts_with(dir));
+    }
+
+    /// Vuelve a vigilar un directorio nuevo, movido o sustituido y anota lo que pudo cambiar.
+    fn renew(&mut self, dir: &Path, pid: u32, out: &mut Vec<(PathBuf, u32)>) {
+        self.forget_tree(dir);
+        out.extend(self.base.keys().filter(|p| p.starts_with(dir)).map(|p| (p.clone(), pid)));
+        if self.is_full(dir) {
+            if dir.is_dir() {
+                self.add_tree_new(dir, pid, out);
+            }
+            return;
+        }
+        let loose: Vec<PathBuf> = self.files.keys().filter(|p| p.starts_with(dir)).cloned().collect();
+        for p in loose {
+            if p.parent().is_some_and(|d| self.mark(d)) {
+                out.push((p, pid));
+            }
+        }
+    }
+
+    /// Un directorio puede sustituirse desde un padre que no se vigila (un despliegue
+    /// que recrea /opt/app): se comprueba de vez en cuando que siguen siendo los mismos.
+    pub fn recheck(&mut self) -> Vec<Change> {
+        // Los de --watch siempre: pueden faltar un rato y volver.
+        let mut dirs: HashSet<PathBuf> = self.watched.keys().chain(&self.full).cloned().collect();
+        if self.watched.len() < self.max {
+            dirs.extend(self.files.keys().filter_map(|p| p.parent().map(Path::to_path_buf)));
+        }
+        let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
+        dirs.sort_unstable(); // los padres primero: renovarlos renueva a los hijos
+        let mut touched = vec![];
+        for d in dirs {
+            let (there, now) = (d.is_dir(), cpath(&d).as_ref().and_then(handle_of));
+            let same = match self.watched.get(&d) { Some(h) => there && *h == now, None => !there };
+            if !same {
+                self.renew(&d, 0, &mut touched);
+            }
+        }
+        self.changes(touched)
     }
 
     fn remember(&mut self, p: &Path) {
@@ -134,6 +226,10 @@ impl Watcher {
             let b = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize) };
             self.parse(b, &mut touched);
         }
+        self.changes(touched)
+    }
+
+    fn changes(&mut self, touched: Vec<(PathBuf, u32)>) -> Vec<Change> {
         let mut seen = HashMap::new();
         for (p, pid) in touched {
             // El último autor es el que dejó el archivo como está.
@@ -168,13 +264,12 @@ impl Watcher {
             }
             let p = dir.join(name);
             if mask & libc::FAN_ONDIR != 0 {
-                if self.is_full(&p) && p.is_dir() {
-                    self.watched.remove(&p);
-                    self.add_tree_new(&p, pid, out);
+                if mask & (libc::FAN_CREATE | libc::FAN_DELETE | libc::FAN_MOVED_FROM | libc::FAN_MOVED_TO) != 0 {
+                    self.renew(&p, pid, out);
                 }
                 continue;
             }
-            if !noise(&p) && (self.is_full(&p) || self.files.contains(&p)) {
+            if !noise(&p) && (self.is_full(&p) || self.files.contains_key(&p)) {
                 out.push((p, pid));
             }
         }
@@ -198,18 +293,18 @@ impl Watcher {
     /// Modo sin autor: recorre lo vigilado buscando diferencias.
     pub fn rescan(&mut self) -> Vec<Change> {
         let mut paths: HashSet<PathBuf> = self.base.keys().cloned().collect();
-        for d in self.watched.clone() {
+        for d in self.watched.keys().cloned().collect::<Vec<_>>() {
             for e in fs::read_dir(&d).into_iter().flatten().flatten() {
                 let p = e.path();
                 match e.file_type() {
                     Ok(t) if t.is_dir() => {
-                        if self.is_full(&p) && !self.watched.contains(&p) {
+                        if self.is_full(&p) && !self.watched.contains_key(&p) {
                             let mut v = vec![];
                             self.add_tree_new(&p, 0, &mut v);
                             paths.extend(v.into_iter().map(|x| x.0));
                         }
                     }
-                    Ok(_) if !noise(&p) && (self.is_full(&p) || self.files.contains(&p)) => { paths.insert(p); }
+                    Ok(_) if !noise(&p) && (self.is_full(&p) || self.files.contains_key(&p)) => { paths.insert(p); }
                     _ => {}
                 }
             }
@@ -373,6 +468,25 @@ mod tests {
         assert!(diff("", &"x\n".repeat(500)).lines().count() == 41);
     }
 
+    /// Un despliegue lento: el directorio falta durante varias comprobaciones.
+    #[test]
+    fn raiz_que_falta_un_rato() {
+        let d = std::env::temp_dir().join(format!("bbx-raiz-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("a.conf"), "v1").unwrap();
+        let mut w = Watcher::new(std::slice::from_ref(&d));
+        w.fd = None;
+        fs::remove_dir_all(&d).unwrap();
+        assert_eq!(w.recheck()[0].op, FileOp::Delete);
+        assert!(w.recheck().is_empty());
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("a.conf"), "v2").unwrap();
+        assert_eq!(w.recheck()[0].op, FileOp::Create);
+        fs::write(d.join("a.conf"), "v3, ya vigilado").unwrap();
+        assert_eq!(w.rescan()[0].op, FileOp::Write);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
     fn escenario(poll: bool) {
         let d = std::env::temp_dir().join(format!("bbx-fsw-{poll}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -411,10 +525,64 @@ mod tests {
         assert_eq!(go(&mut w)[0].1, FileOp::Create);
         fs::write(d.join("nuevo/n.conf"), "adios").unwrap();
         assert_eq!(go(&mut w)[0].1, FileOp::Write);
+        // Un despliegue: el directorio entero se cambia por otro con el mismo nombre.
+        for (x, t) in [("app", "v1"), ("app.new", "v2")] {
+            fs::create_dir_all(d.join(x).join("conf.d")).unwrap();
+            fs::write(d.join(x).join("conf.d/x.conf"), t).unwrap();
+        }
+        go(&mut w);
+        fs::rename(d.join("app"), d.join("app.old")).unwrap();
+        fs::rename(d.join("app.new"), d.join("app")).unwrap();
+        go(&mut w);
+        fs::write(d.join("app.old/conf.d/x.conf"), "viejo").unwrap();
+        assert!(w.poll_or(poll).iter().all(|c| !c.path.contains("/app/")), "lo del viejo no es de la ruta viva");
+        fs::write(d.join("app/conf.d/x.conf"), "v3").unwrap();
+        let v = w.poll_or(poll);
+        assert!(v.len() == 1 && v[0].path.ends_with("/app/conf.d/x.conf") && v[0].diff == "-v2\n+v3", "{}", v.len());
         fs::remove_file(d.join("a.conf")).unwrap();
         assert_eq!(go(&mut w)[0].1, FileOp::Delete);
         fs::remove_dir_all(d).unwrap();
     }
+    impl Watcher {
+        fn poll_or(&mut self, poll: bool) -> Vec<Change> {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            if poll { self.rescan() } else { self.poll() }
+        }
+    }
+
+    /// Archivos sueltos: su directorio se sustituye desde un padre sin vigilar, y el
+    /// cupo se agota con trabajos de usar y tirar.
+    #[test]
+    fn archivos_sueltos() {
+        let d = std::env::temp_dir().join(format!("bbx-sueltos-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let put = |p: &str, t: &str| { let p = d.join(p); fs::create_dir_all(p.parent().unwrap()).unwrap(); fs::write(&p, t).unwrap(); p };
+        let mut w = Watcher::new(&[]);
+        let app = put("app/app.py", "v1");
+        w.add_file(&app);
+        assert!(w.recheck().is_empty());
+        put("nuevo/app.py", "v2");
+        fs::rename(d.join("app"), d.join("viejo")).unwrap();
+        assert!(w.recheck().iter().any(|c| c.op == FileOp::Delete));
+        fs::rename(d.join("nuevo"), d.join("app")).unwrap();
+        assert!(w.recheck().iter().any(|c| c.op == FileOp::Create && c.diff == "+v2"));
+        assert!(w.recheck().is_empty());
+        w.max = 16;
+        for i in 0..100 {
+            let p = put(&format!("job{i}/run.sh"), "x");
+            w.add_file(&p);
+            fs::remove_dir_all(p.parent().unwrap()).unwrap();
+        }
+        assert!(!w.full_up && w.files.len() <= 16 && w.watched.len() <= 16, "{} {}", w.files.len(), w.watched.len());
+        assert!(w.files.contains_key(&app), "lo que existe no se suelta por lo que ya no está");
+        for i in 0..40 {
+            w.add_file(&put(&format!("vivo{i}/run.sh"), "x"));
+        }
+        assert!(w.full_up && w.files.contains_key(&d.join("vivo39/run.sh")) && w.files.len() <= 16);
+        drop(w);
+        fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn con_fanotify() { escenario(false) }
     #[test]

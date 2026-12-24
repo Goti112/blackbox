@@ -12,7 +12,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const HTML: &str = include_str!("web.html");
@@ -27,7 +27,8 @@ pub fn serve(dir: PathBuf, listen: &str, token: Option<String>) -> Result<(), St
     store::info(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let l = TcpListener::bind(listen).map_err(|e| format!("{listen}: {e}"))?;
     let addr = l.local_addr().map_err(|e| e.to_string())?;
-    let token: Arc<str> = match token { Some(t) => t, None => random_hex(16)? }.into();
+    // Una variable de entorno vacía no puede dejar la web sin protección.
+    let token: Arc<str> = match token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) { Some(t) => t, None => random_hex(16)? }.into();
     println!("{}", tr!("Abre  http://{addr}/#{token}", "Open  http://{addr}/#{token}"));
     if !addr.ip().is_loopback() {
         eprintln!("{}", tr!("Aviso: sin cifrar y accesible desde la red. Mejor un túnel: ssh -L {0}:127.0.0.1:{0} servidor", "Warning: unencrypted and reachable from the network. Prefer a tunnel: ssh -L {0}:127.0.0.1:{0} server", addr.port()));
@@ -50,7 +51,7 @@ pub fn serve(dir: PathBuf, listen: &str, token: Option<String>) -> Result<(), St
 }
 
 fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |x, (p, q)| x | (p ^ q)) == 0
+    !b.is_empty() && a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |x, (p, q)| x | (p ^ q)) == 0
 }
 
 fn unescape(s: &str) -> String {
@@ -109,7 +110,11 @@ fn handle(mut c: TcpStream, dir: &Path, token: &str) -> std::io::Result<()> {
     c.write_all(body.as_bytes())
 }
 
+/// Leer un periodo puede ocupar cientos de MB: las consultas pesadas van de una en una.
+static HEAVY: Mutex<()> = Mutex::new(());
+
 fn api(dir: &Path, name: &str, q: &HashMap<String, String>) -> Result<Value, String> {
+    let _turn = (name != "info").then(|| HEAVY.lock().unwrap_or_else(|e| e.into_inner()));
     let num = |k: &str| q.get(k).and_then(|v| v.parse::<i64>().ok()).ok_or_else(|| format!("falta «{k}»"));
     let load = |a: i64, b: i64, w: &(dyn Fn(&str) -> bool + Sync)| store::load(dir, a, b, w).map_err(|e| e.to_string());
     let span = || -> Result<(i64, i64), String> {
@@ -129,18 +134,19 @@ fn api(dir: &Path, name: &str, q: &HashMap<String, String>) -> Result<Value, Str
         }
         "at" => {
             let t = num("t")?;
-            Ok(crate::cli::state_at(&load(t, t, &|_| true)?, t, 40))
+            Ok(crate::cli::state_at(&load(store::state_from(dir, t).unwrap_or(t), t, &|_| true)?, t, 40))
         }
         "events" => {
             let t = num("t")?;
             Ok(around(&load(t - 60_000, t + 30_000, &|_| false)?, t))
         }
         "why" => {
-            let now = now_ms();
-            let from = now - 7 * 86_400_000;
-            let d = load(from, now, &analyze::wants)?;
+            // Lo que esté mirando la página y, como en la terminal, un día por lo menos.
+            let to = num("to").unwrap_or_else(|_| now_ms());
+            let from = num("from").unwrap_or(to).min(to - 86_400_000);
+            let d = load(from, to, &analyze::wants)?;
             let t = q.get("target").map(String::as_str).filter(|t| !t.is_empty());
-            serde_json::to_value(Ctx::new(&d).why(t, None, from, now)).map_err(|e| e.to_string())
+            serde_json::to_value(Ctx::new(&d).why(t, None, from, to)).map_err(|e| e.to_string())
         }
         _ => Err("no existe".into()),
     }
@@ -151,9 +157,22 @@ fn info(dir: &Path) -> Result<Value, String> {
     let (Some(a), Some(b)) = (i.t0, i.t1) else { return Err(tr!("la grabación está vacía", "the recording is empty")) };
     let d = store::load(dir, b - 1, b, &|_| false).map_err(|e| e.to_string())?;
     // El nombre sale de la grabación: puede ser la de otra máquina.
-    let host = d.events.iter().rev().find_map(|e| match &e.k { Kind::Start { host, .. } => Some(host.clone()), _ => None })
-        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|s| s.trim().to_string())).unwrap_or_default();
+    let host = d.events.iter().rev().find_map(store::host_of).map_or_else(|| old_host(dir), Ok)?;
     Ok(json!({"t0": a, "t1": b, "host": host, "lang": if english() { "en" } else { "es" }}))
+}
+
+/// Las grabaciones antiguas solo dicen el nombre al arrancar: hay que buscar ese
+/// arranque. Si no está, se dice; el nombre de esta máquina sería otro.
+fn old_host(dir: &Path) -> Result<String, String> {
+    static KNOWN: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, h)) = known.as_ref().filter(|(d, _)| d == dir) {
+        return Ok(h.clone());
+    }
+    let d = store::load(dir, i64::MIN, i64::MAX, &|_| false).map_err(|e| e.to_string())?;
+    let h = d.events.iter().rev().find_map(store::host_of).unwrap_or_else(|| tr!("máquina desconocida", "unknown machine"));
+    *known = Some((dir.into(), h.clone()));
+    Ok(h)
 }
 
 fn wants(n: &str) -> bool {
@@ -236,7 +255,26 @@ pub fn report(dir: &Path, out: &Path, a: i64, b: i64) -> Result<(), String> {
     });
     // `<` escapado: el contenido grabado no puede cerrar la etiqueta script.
     let html = HTML.replace(" nonce=\"__NONCE__\"", "").replace("/*__DATA__*/null", &data.to_string().replace('<', "\\u003c"));
-    std::fs::write(out, html).map_err(|e| format!("{}: {e}", out.display()))
+    write_private(out, html.as_bytes()).map_err(|e| format!("{}: {e}", out.display()))
+}
+
+/// Solo legible por su dueño, como la grabación. Se escribe aparte y se renombra:
+/// así no se sigue un enlace que otro haya dejado en /tmp ni se heredan permisos.
+/// Un dispositivo (/dev/stdout, una tubería propia) no se puede sustituir: se escribe en él.
+fn write_private(out: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+    let device = (dir.starts_with("/dev") && !dir.starts_with("/dev/shm")) || dir.starts_with("/proc")
+        || std::fs::symlink_metadata(out).is_ok_and(|m| !m.is_file() && !m.is_symlink() && !m.is_dir() && m.uid() == unsafe { libc::geteuid() });
+    if device {
+        return std::fs::OpenOptions::new().write(true).truncate(true).open(out)?.write_all(data);
+    }
+    let mut name = std::ffi::OsString::from(".");
+    name.push(out.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
+    name.push(format!(".{}", random_hex(6).map_err(std::io::Error::other)?));
+    let tmp = out.with_file_name(name);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    f.write_all(data).and_then(|_| f.sync_all()).and_then(|_| std::fs::rename(&tmp, out)).inspect_err(|_| { let _ = std::fs::remove_file(&tmp); })
 }
 
 #[cfg(test)]
@@ -245,8 +283,26 @@ mod tests {
     #[test]
     fn piezas() {
         assert_eq!(unescape("a%20b+c%zz%"), "a b c%zz%");
-        assert!(same("ab", "ab") && !same("ab", "ac") && !same("ab", "abc"));
+        assert!(same("ab", "ab") && !same("ab", "ac") && !same("ab", "abc") && !same("", ""));
         assert!(HTML.contains("/*__DATA__*/null") && HTML.contains("nonce=\"__NONCE__\""));
+    }
+    #[test]
+    fn informe_privado() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let d = std::env::temp_dir().join(format!("bbx-informe-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("ajeno"), "intacto").unwrap();
+        symlink(d.join("ajeno"), d.join("i.html")).unwrap();
+        write_private(&d.join("i.html"), b"x").unwrap();
+        write_private(&d.join("i.html"), b"y").unwrap();
+        let m = std::fs::symlink_metadata(d.join("i.html")).unwrap();
+        assert!(m.is_file() && m.permissions().mode() & 0o777 == 0o600);
+        assert_eq!(std::fs::read_to_string(d.join("ajeno")).unwrap(), "intacto");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        std::fs::remove_dir_all(d).unwrap();
+        use std::os::unix::fs::FileTypeExt;
+        write_private(Path::new("/dev/null"), b"x").unwrap();
+        assert!(std::fs::metadata("/dev/null").unwrap().file_type().is_char_device(), "sigue siendo el dispositivo");
     }
     #[test]
     fn resumen_conserva_picos_y_huecos() {

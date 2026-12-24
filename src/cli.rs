@@ -166,8 +166,8 @@ pub fn main() -> Result<(), String> {
             }
             for r in &v {
                 let s = r.symptom.as_ref().unwrap();
-                println!("{}  {}", dim(&fmt_rel_day(s.t, b)), bold(&s.text));
-                println!("          → {}", r.best.as_ref().map_or_else(|| tr!("causa desconocida", "unknown cause"), |f| format!("{} {}", f.title, dim(&format!("({})", conf(r.confidence))))));
+                println!("{}  {}", dim(&fmt_rel_day(s.t, b)), bold(&clean(&s.text)));
+                println!("          → {}", r.best.as_ref().map_or_else(|| tr!("causa desconocida", "unknown cause"), |f| format!("{} {}", clean(&f.title), dim(&format!("({})", conf(r.confidence))))));
             }
             Ok(())
         }
@@ -192,7 +192,7 @@ pub fn main() -> Result<(), String> {
                     continue;
                 }
                 shown += 1;
-                if json { println!("{v}") } else { println!("{}  {:<9} {}", dim(&fmt_rel_day(e.t, b)), k, text) }
+                if json { println!("{}", clean_json(&v.to_string())) } else { println!("{}  {:<9} {}", dim(&fmt_rel_day(e.t, b)), k, text) }
             }
             if shown == 0 && !json {
                 println!("{}", tr!("Nada que mostrar entre {} y {}. Con --all salen también los procesos que acaban bien.", "Nothing to show between {} and {}. Use --all to include processes that ended well.", fmt_full(a), fmt_full(b)));
@@ -203,8 +203,11 @@ pub fn main() -> Result<(), String> {
         Cmd::Report { out, range } => {
             let (a, b) = resolve(&range, 3_600_000)?;
             crate::web::report(&dir, &out, a, b)?;
+            if out.starts_with("/dev") || out.starts_with("/proc") {
+                return Ok(()); // el informe va a otro programa: los permisos no son cosa nuestra
+            }
             let o = out.display();
-            println!("{}", tr!("{o} listo. Contiene órdenes, rutas y logs: revísalo antes de compartirlo.", "{o} ready. It contains commands, paths and logs: review it before sharing."));
+            println!("{}", tr!("{o} listo. Contiene órdenes, rutas y logs: revísalo antes de compartirlo. Solo puede leerlo su dueño.", "{o} ready. It contains commands, paths and logs: review it before sharing. Only its owner can read it."));
             Ok(())
         }
         Cmd::Install => crate::install::install(),
@@ -221,7 +224,7 @@ pub fn main() -> Result<(), String> {
 }
 
 fn print_json<T: serde::Serialize>(v: &T) -> Result<(), String> {
-    println!("{}", serde_json::to_string_pretty(v).map_err(|e| e.to_string())?);
+    println!("{}", clean_json(&serde_json::to_string_pretty(v).map_err(|e| e.to_string())?));
     Ok(())
 }
 
@@ -267,11 +270,11 @@ fn conf(c: Option<Confidence>) -> String {
 
 fn print_report(r: &Report) {
     if let Some(s) = &r.symptom {
-        println!("\n{}  {}", dim(&fmt_full(s.t)), bold(&s.text));
+        println!("\n{}  {}", dim(&fmt_full(s.t)), bold(&clean(&s.text)));
         if let Some(b) = &r.best {
             for st in &b.steps {
                 let when = fmt_rel_day(st.t, s.t);
-                for (i, l) in st.text.lines().enumerate() {
+                for (i, l) in clean_lines(&st.text).lines().enumerate() {
                     let l = match l.trim_start().chars().next() {
                         Some('+') if i > 0 => style("32", l),
                         Some('-') if i > 0 => style("31", l),
@@ -281,19 +284,19 @@ fn print_report(r: &Report) {
                 }
             }
             let c = match r.confidence { Some(Confidence::High) => "1;32", Some(Confidence::Medium) => "1;33", _ => "1;31" };
-            println!("\n{} {}\n{}", style(c, &tr!("Causa probable:", "Probable cause:")), bold(&b.title), dim(&format!("({})", conf(r.confidence))));
+            println!("\n{} {}\n{}", style(c, &tr!("Causa probable:", "Probable cause:")), bold(&clean(&b.title)), dim(&format!("({})", conf(r.confidence))));
         }
         if !r.context.is_empty() {
-            println!("\n{} {}", dim(&tr!("En ese momento:", "At that moment:")), r.context.join(" · "));
+            println!("\n{} {}", dim(&tr!("En ese momento:", "At that moment:")), clean(&r.context.join(" · ")));
         }
     }
     for n in &r.notes {
-        println!("\n{n}");
+        println!("\n{}", clean_lines(n));
     }
     if !r.others.is_empty() {
         println!("\n{}", dim(&tr!("También es posible:", "Also possible:")));
         for o in &r.others {
-            println!("  · {}", o.title);
+            println!("  · {}", clean(&o.title));
         }
     }
     println!();
@@ -309,8 +312,11 @@ pub fn boring(e: &Event, w: &World) -> bool {
     }
 }
 
-/// Un evento en una línea legible.
-pub fn describe(e: &Event, w: &World) -> String {
+/// Un evento en una línea legible. Rutas, nombres y contenidos los pudo escribir
+/// cualquiera: aquí se les quita lo que una terminal obedecería.
+pub fn describe(e: &Event, w: &World) -> String { clean(&describe_raw(e, w)) }
+
+fn describe_raw(e: &Event, w: &World) -> String {
     let name = |pid: u32| w.get(pid, e.t).map_or_else(|| format!("pid {pid}"), |l| format!("{}[{pid}]", analyze::label(&l.p)));
     let n = name(e.pid);
     match &e.k {
@@ -328,7 +334,7 @@ pub fn describe(e: &Event, w: &World) -> String {
         }
         Kind::Signal { sig, from, kernel, .. } => { let (s, f) = (sig_name(*sig), if *kernel { "kernel".into() } else { name(*from) }); format!("{f} → {n}: {s}") }
         Kind::Oom { comm, .. } => tr!("sin memoria: el kernel mata a {comm}[{}]", "out of memory: kernel kills {comm}[{}]", e.pid),
-        Kind::Listen { port, addr, open } => if *open { tr!("{n} escucha en {addr}:{port}", "{n} listens on {addr}:{port}") } else { tr!("{n} deja de escuchar en {addr}:{port}", "{n} stops listening on {addr}:{port}") },
+        Kind::Listen { port, addr, open, .. } => if *open { tr!("{n} escucha en {addr}:{port}", "{n} listens on {addr}:{port}") } else { tr!("{n} deja de escuchar en {addr}:{port}", "{n} stops listening on {addr}:{port}") },
         Kind::ConnFail { port, addr, .. } => tr!("{n} no conecta con {addr}:{port}", "{n} cannot connect to {addr}:{port}"),
         Kind::Err { errno, call, count, arg, .. } => format!("{n} {call} {arg}: {} ×{count}", std::io::Error::from_raw_os_error(*errno)),
         Kind::Write { mount, bytes, creates, file, .. } => { let b = fmt_bytes(*bytes as i64); tr!("{n} escribe {b} en {mount} ({creates} archivos nuevos) {file}", "{n} writes {b} to {mount} ({creates} new files) {file}") }
@@ -368,7 +374,7 @@ pub fn state_at(d: &Data, t: i64, top: usize) -> serde_json::Value {
 }
 
 fn at(dir: &Path, t: i64, top: usize, json: bool) -> Result<(), String> {
-    let d = read(dir, t, t, &|_| true)?;
+    let d = read(dir, store::state_from(dir, t).unwrap_or(t), t, &|_| true)?;
     let s = state_at(&d, t, top);
     if json {
         return print_json(&s);
@@ -389,18 +395,19 @@ fn at(dir: &Path, t: i64, top: usize, json: bool) -> Result<(), String> {
     for (k, v) in s["sys"].as_object().unwrap() {
         if let Some(m) = k.strip_prefix("fs.").and_then(|k| k.strip_suffix(".avail")) {
             let (tot, av) = (g(&format!("fs.{m}.total")).unwrap_or(1).max(1), v.as_i64().unwrap_or(0));
+            let m = clean(m);
             println!("{}", tr!("Disco {m}: {} libres ({} % usado)", "Disk {m}: {} free ({}% used)", fmt_bytes(av), 100 - av * 100 / tot));
         }
     }
     println!("\n{}", dim(&format!("{:>7} {:>6} {:>9}  {:<12} {}", "PID", "CPU%", "MEM", "USER", tr!("PROCESO ({} en total)", "PROCESS ({} total)", s["total"]))));
     for p in s["procs"].as_array().unwrap() {
-        println!("{:>7} {:>6.1} {:>9}  {:<12} {}", p["pid"], p["cpu"].as_f64().unwrap_or(0.0), fmt_bytes(p["rss"].as_i64().unwrap_or(0)), clip(p["user"].as_str().unwrap_or(""), 12), clip(p["cmd"].as_str().unwrap_or(""), 90));
+        println!("{:>7} {:>6.1} {:>9}  {:<12} {}", p["pid"], p["cpu"].as_f64().unwrap_or(0.0), fmt_bytes(p["rss"].as_i64().unwrap_or(0)), clip(&clean(p["user"].as_str().unwrap_or("")), 12), clip(&clean(p["cmd"].as_str().unwrap_or("")), 90));
     }
     let l = s["listeners"].as_array().unwrap();
     if !l.is_empty() {
         println!("\n{}", dim(&tr!("PUERTOS EN ESCUCHA", "LISTENING PORTS")));
         for x in l {
-            println!("  {}:{}  {}[{}]", x["addr"].as_str().unwrap_or(""), x["port"], x["comm"].as_str().unwrap_or(""), x["pid"]);
+            println!("  {}:{}  {}[{}]", x["addr"].as_str().unwrap_or(""), x["port"], clean(x["comm"].as_str().unwrap_or("")), x["pid"]);
         }
     }
     println!();
@@ -421,4 +428,23 @@ fn status(dir: &Path) -> Result<(), String> {
         println!("{}", tr!("  {} segmentos dañados", "  {} damaged segments", i.bad));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nada_grabado_controla_la_terminal() {
+        let bad = "x\x1b]0;INYECTADO\x07\u{9b}31m";
+        let ev = |k| Event { t: 1, pid: 5, k };
+        let v = [
+            ev(Kind::File { path: format!("/etc/{bad}"), op: FileOp::Write, by: bad.into(), user: None, diff: format!("+{bad}\n-b") }),
+            ev(Kind::Exit { comm: bad.into(), code: 1, sig: 0, last_open: Some((bad.into(), 2)), known: true }),
+            ev(Kind::Err { errno: 2, call: "open".into(), comm: bad.into(), count: 1, arg: bad.into(), ns: 0 }),
+            ev(Kind::Log { src: bad.into(), prio: 3, msg: bad.into() }),
+        ];
+        for e in &v {
+            assert!(!describe(e, &World::default()).chars().any(char::is_control), "{e:?}");
+        }
+    }
 }

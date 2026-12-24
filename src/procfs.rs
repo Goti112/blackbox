@@ -245,6 +245,12 @@ pub fn system(r: &mut Rates, dt_ms: i64, out: &mut Out) {
 
 fn round(v: i64, step: i64) -> i64 { (v + step / 2) / step * step }
 
+/// Montajes que no son discos del servidor. Se compara por tramos: /snapshots sí lo es.
+fn virtual_mount(path: &str) -> bool {
+    ["/proc", "/sys", "/dev", "/snap", "/run/credentials", "/run/user"].iter().any(|p| std::path::Path::new(path).starts_with(p))
+        || path.starts_with("/var/lib/docker/") // la propia /var/lib/docker puede ser un disco
+}
+
 pub struct Mount { pub path: String, pub dev: u32 }
 
 /// Sistemas de archivos con disco detrás. Los de red se omiten a propósito: si el
@@ -259,7 +265,7 @@ pub fn mounts() -> Vec<Mount> {
             continue;
         }
         let path = unescape(a[4]);
-        if ["/proc", "/sys", "/dev", "/snap", "/run/credentials", "/run/user", "/var/lib/docker/"].iter().any(|p| path.starts_with(p)) || a[5].split(',').any(|o| o == "ro") {
+        if virtual_mount(&path) || a[5].split(',').any(|o| o == "ro") {
             continue;
         }
         let Some((ma, mi)) = a[2].split_once(':').and_then(|(x, y)| Some((x.parse::<u32>().ok()?, y.parse::<u32>().ok()?))) else { continue };
@@ -335,10 +341,26 @@ pub fn biggest_open(pid: u32, dev: u32) -> Option<String> {
     best.map(|b| b.1)
 }
 
+/// Espacio de red del proceso.
+pub fn netns(pid: u32) -> Option<u32> {
+    fs::read_link(format!("/proc/{pid}/ns/net")).ok()?.to_str()?.strip_prefix("net:[")?.strip_suffix(']')?.parse().ok()
+}
+
 pub fn listeners() -> Vec<Listener> {
-    let mut by_inode: HashMap<u64, (u16, String)> = HashMap::new();
-    for (path, v6) in [("/proc/net/tcp", false), ("/proc/net/tcp6", true)] {
-        for l in fs::read_to_string(path).unwrap_or_default().lines().skip(1) {
+    let mut by_inode: HashMap<u64, (u16, String, u32)> = HashMap::new();
+    // Cada contenedor tiene su tabla: basta leerla desde uno de sus procesos.
+    let me = std::process::id();
+    let mut nets: BTreeMap<u32, u32> = BTreeMap::new();
+    for pid in std::iter::once(me).chain(pids()) {
+        if let Some(n) = netns(pid) {
+            nets.entry(n).or_insert(pid);
+        }
+    }
+    if nets.is_empty() {
+        nets.insert(0, me);
+    }
+    for (ns, pid, file, v6) in nets.iter().flat_map(|(n, p)| [(*n, *p, "tcp", false), (*n, *p, "tcp6", true)]) {
+        for l in fs::read_to_string(format!("/proc/{pid}/net/{file}")).unwrap_or_default().lines().skip(1) {
             let f: Vec<&str> = l.split_whitespace().collect();
             if f.len() < 10 || f[3] != "0A" {
                 continue;
@@ -349,7 +371,7 @@ pub fn listeners() -> Vec<Listener> {
                 let w = std::str::from_utf8(w).ok().and_then(|w| u32::from_str_radix(w, 16).ok()).unwrap_or(0);
                 b[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
             }
-            by_inode.insert(ino, (u16::from_str_radix(p, 16).unwrap_or(0), crate::ebpf::fmt_ip(if v6 { 10 } else { 2 }, &b)));
+            by_inode.insert(ino, (u16::from_str_radix(p, 16).unwrap_or(0), crate::ebpf::fmt_ip(if v6 { 10 } else { 2 }, &b), ns));
         }
     }
     let mut out = vec![];
@@ -361,9 +383,9 @@ pub fn listeners() -> Vec<Listener> {
         for e in d.flatten() {
             let Ok(l) = fs::read_link(e.path()) else { continue };
             let Some(ino) = l.to_str().and_then(|s| s.strip_prefix("socket:[")?.strip_suffix(']')?.parse::<u64>().ok()) else { continue };
-            if let Some((port, addr)) = by_inode.remove(&ino) {
+            if let Some((port, addr, ns)) = by_inode.remove(&ino) {
                 let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default().trim().to_string();
-                out.push(Listener { port, addr, pid, comm });
+                out.push(Listener { port, addr, pid, comm, ns });
             }
         }
     }
@@ -397,7 +419,17 @@ mod tests {
         assert_eq!(unit_of("0::/user.slice/user-1000.slice/session-3.scope"), "session-3.scope");
         let id = "a".repeat(64);
         assert_eq!(unit_of(&format!("0::/system.slice/docker-{id}.scope")), "docker:aaaaaaaaaaaa");
+        assert_eq!(unit_of(&format!("0::/machine.slice/libpod-{id}.scope/container")), "docker:aaaaaaaaaaaa");
         assert_eq!(unit_of("0::/"), "");
+    }
+    #[test]
+    fn montajes() {
+        for m in ["/", "/snapshots", "/system", "/devel", "/processed", "/var/lib/docker"] {
+            assert!(!virtual_mount(m), "{m}");
+        }
+        for m in ["/snap/core/1", "/sys/fs/cgroup", "/dev", "/dev/shm", "/var/lib/docker/overlay2/x"] {
+            assert!(virtual_mount(m), "{m}");
+        }
     }
     #[test]
     fn yo_mismo() {
@@ -408,7 +440,7 @@ mod tests {
         assert!(fds(me).unwrap() > 2 && fd_limit(me).unwrap() > 2);
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        assert!(listeners().iter().any(|x| x.port == port && x.pid == me && x.addr == "127.0.0.1"));
+        assert!(listeners().iter().any(|x| x.port == port && x.pid == me && x.addr == "127.0.0.1" && Some(x.ns) == netns(me)));
         assert_eq!(split_args(b"a\0\0b\0"), ["a", "", "b"]);
     }
 }

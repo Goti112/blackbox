@@ -46,8 +46,15 @@ struct file { struct inode *f_inode; } CORE;
 struct fdtable { unsigned int max_fds; struct file **fd; } CORE;
 struct files_struct { struct fdtable *fdt; } CORE;
 struct kernfs_node { const char *name; } CORE;
-struct cgroup { struct kernfs_node *kn; } CORE;
+struct cgroup_subsys_state { struct cgroup_subsys_state *parent; } CORE;
+struct cgroup { struct cgroup_subsys_state self; struct kernfs_node *kn; } CORE;
 struct css_set { struct cgroup *dfl_cgrp; } CORE;
+struct ns_common { unsigned int inum; } CORE;
+struct net { struct ns_common ns; } CORE;
+struct nsproxy { struct net *net_ns; } CORE;
+typedef struct { struct net *net; } CORE possible_net_t;
+struct sock_common { possible_net_t skc_net; } CORE;
+struct sock { struct sock_common __sk_common; } CORE;
 struct task_struct {
     int tgid;
     int exit_code;
@@ -57,6 +64,7 @@ struct task_struct {
     struct files_struct *files;
     struct kuid loginuid;
     struct css_set *cgroups;
+    struct nsproxy *nsproxy;
 } CORE;
 #if defined(__TARGET_ARCH_x86)
 struct pt_regs { unsigned long r10, dx, si, di, orig_ax; } CORE;
@@ -129,6 +137,8 @@ struct event {
     char comm[16];
     char data[256]; // cmdline (separada por \0) o ruta
     char cg[80];    // último tramo del cgroup: nginx.service, docker-<id>.scope
+    u32 netns;      // EV_SOCK y bind fallido: espacio de red
+    u32 pad2;
 };
 
 struct { __uint(type, MAP_RINGBUF); __uint(max_entries, 4 << 20); } EVENTS SEC(".maps");
@@ -160,6 +170,7 @@ INLINE struct event *ev_new(u32 kind) {
     }
     __builtin_memset(e, 0, __builtin_offsetof(struct event, data));
     e->data[0] = 0;
+    e->netns = e->pad2 = 0;
     e->cg[0] = 0; // el anillo reutiliza memoria: que no queden restos
     e->ts = bpf_ktime_get_ns();
     e->kind = kind;
@@ -180,16 +191,31 @@ INLINE void fill_task(struct event *e, struct task_struct *t) {
 
 // Se toma aquí porque un servicio que falla al arrancar vive milisegundos: cuando
 // el grabador mirase /proc ya no estaría.
-INLINE void fill_cgroup(struct event *e, struct task_struct *t) {
-    struct css_set *cs = 0;
-    struct cgroup *c = 0;
+INLINE void cgroup_name(struct event *e, struct cgroup *c) {
     struct kernfs_node *kn = 0;
     const char *name = 0;
-    READ(cs, t->cgroups);
-    if (cs) READ(c, cs->dfl_cgrp);
     if (c) READ(kn, c->kn);
     if (kn) READ(name, kn->name);
     if (name) bpf_probe_read_kernel_str(e->cg, sizeof(e->cg), name);
+}
+
+INLINE void fill_cgroup(struct event *e, struct task_struct *t) {
+    struct css_set *cs = 0;
+    struct cgroup *c = 0;
+    struct cgroup_subsys_state *up = 0;
+    READ(cs, t->cgroups);
+    if (cs) READ(c, cs->dfl_cgrp);
+    cgroup_name(e, c);
+    // Podman con crun: libpod-<id>.scope/container. El nombre útil es el de arriba.
+    static const char sub[] = "container";
+    for (int i = 0; i < (int)sizeof(sub); i++)
+        if (e->cg[i] != sub[i]) return;
+    READ(up, c->self.parent);
+    cgroup_name(e, (struct cgroup *)up); // self es el primer campo de cgroup
+}
+
+INLINE void fill_net(struct event *e, struct net *n) {
+    if (n) READ(e->netns, n->ns.inum);
 }
 
 SEC("tracepoint/sched/sched_process_exec")
@@ -308,6 +334,11 @@ int bb_sock(struct tp_sock *c) {
     e->family = c->family;
     if (c->family == 2) bpf_probe_read_kernel(e->addr, 4, failed ? c->d4 : c->s4);
     else bpf_probe_read_kernel(e->addr, 16, failed ? c->d6 : c->s6);
+    struct sock *s = (void *)sk;
+    struct net *net = 0;
+    if (__builtin_preserve_field_info(s->__sk_common.skc_net.net, 2 /* existe */))
+        READ(net, s->__sk_common.skc_net.net);
+    fill_net(e, net);
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
@@ -410,7 +441,13 @@ int bb_sysexit(u64 *ctx) {
         }
         long fd = out_fd(nr, regs);
         if (fd < 0) return 0;
-        if (nr == NR_fallocate) len = (typeof(len))ARG4(regs);
+        if (nr == NR_fallocate) {
+            // Solo KEEP_SIZE (1) reserva sitio; los demás modos lo liberan o lo mueven.
+            unsigned long mode = 0;
+            mode = (typeof(mode))ARG2(regs);
+            if ((u32)mode & ~1u) return 0;
+            len = (typeof(len))ARG4(regs);
+        }
         if (len) count_write(bpf_get_current_task_btf(), fd, len, 0);
         return 0;
     }
@@ -454,6 +491,12 @@ int bb_sysexit(u64 *ctx) {
         bpf_probe_read_user(&sa, sizeof(sa), usa);
         e->family = sa.family;
         e->dport = sa.port >> 8 | sa.port << 8;
+        struct task_struct *t = (void *)bpf_get_current_task();
+        struct nsproxy *np = 0;
+        struct net *net = 0;
+        READ(np, t->nsproxy);
+        if (np) READ(net, np->net_ns);
+        fill_net(e, net);
     }
     bpf_ringbuf_submit(e, 0);
     return 0;

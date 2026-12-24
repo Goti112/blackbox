@@ -39,7 +39,7 @@ impl World {
         let mut w = World::default();
         for e in &d.events {
             match &e.k {
-                Kind::Snapshot { procs, listeners } => {
+                Kind::Snapshot { procs, listeners, .. } => {
                     let set: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
                     for l in listeners {
                         w.listened.entry(l.pid).or_default().push(e.t);
@@ -136,26 +136,62 @@ impl World {
     }
 }
 
+/// Apunta que se abre o se cierra una escucha. Puede haber varias iguales: con
+/// SO_REUSEPORT cada proceso, o cada socket de uno mismo, tiene la suya.
+pub fn apply_listen(v: &mut Vec<Listener>, l: Listener, open: bool) -> Option<Listener> {
+    if open {
+        v.push(l);
+        return None;
+    }
+    let same = |x: &Listener| x.port == l.port && x.addr == l.addr && same_net(x.ns, l.ns);
+    let i = v.iter().position(|x| same(x) && x.pid == l.pid).or_else(|| v.iter().position(same))?;
+    Some(v.swap_remove(i))
+}
+
 /// Puertos en escucha en el instante `t`.
 pub fn listeners_at(d: &Data, t: i64) -> Vec<Listener> {
-    let mut m: HashMap<(u16, String), Listener> = HashMap::new();
+    let mut v = sockets_at(d, t);
+    v.dedup_by(|a, b| a.same_socket(b));
+    v
+}
+
+/// Igual, pero con cada socket: un proceso puede tener varios en el mismo puerto.
+pub fn sockets_at(d: &Data, t: i64) -> Vec<Listener> {
+    let mut v: Vec<Listener> = vec![];
     let mut names: HashMap<u32, String> = HashMap::new();
     for e in d.events.iter().take_while(|e| e.t <= t) {
         match &e.k {
-            Kind::Snapshot { procs, listeners } => {
-                m = listeners.iter().map(|l| ((l.port, l.addr.clone()), l.clone())).collect();
+            Kind::Snapshot { procs, listeners, .. } => {
+                v.clone_from(listeners);
                 names.extend(procs.iter().map(|p| (p.pid, p.comm.clone())));
             }
             Kind::Exec { p } => { names.insert(e.pid, p.comm.clone()); }
-            Kind::Listen { port, addr, open: true } => {
+            Kind::Listen { port, addr, open, ns } => {
                 let comm = names.get(&e.pid).cloned().unwrap_or_default();
-                m.insert((*port, addr.clone()), Listener { port: *port, addr: addr.clone(), pid: e.pid, comm });
+                apply_listen(&mut v, Listener { port: *port, addr: addr.clone(), pid: e.pid, comm, ns: *ns }, *open);
             }
-            Kind::Listen { port, addr, open: false } => { m.remove(&(*port, addr.clone())); }
             _ => {}
         }
     }
-    let mut v: Vec<_> = m.into_values().collect();
-    v.sort_by_key(|l| (l.port, l.addr.clone()));
+    v.sort_by(|a, b| (a.port, &a.addr, a.ns, a.pid).cmp(&(b.port, &b.addr, b.ns, b.pid)));
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn el_nombre_del_hilo_no_cuenta() {
+        let l = |comm: &str, pid| Listener { port: 80, addr: "::".into(), pid, comm: comm.into(), ns: 1 };
+        assert!(l("java", 5).same_socket(&l("http-nio-80", 5)) && !l("java", 5).same_socket(&l("java", 6)));
+    }
+    #[test]
+    fn puertos_por_espacio_de_red() {
+        let l = |t, pid, open, ns| Event { t, pid, k: Kind::Listen { port: 80, addr: "0.0.0.0".into(), open, ns } };
+        let d = Data { events: vec![l(1, 10, true, 1), l(2, 20, true, 2), l(3, 20, false, 2), l(4, 11, true, 1), l(5, 11, true, 1), l(6, 11, false, 1)], ..Default::default() };
+        let at = |t| listeners_at(&d, t).iter().map(|l| l.pid).collect::<Vec<_>>();
+        assert_eq!(at(2), [10, 20]);
+        assert_eq!(at(3), [10], "parar el contenedor no cierra el puerto del servidor");
+        assert_eq!(at(6), [10, 11], "SO_REUSEPORT: queda otra escucha abierta");
+    }
 }

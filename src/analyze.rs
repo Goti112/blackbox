@@ -111,6 +111,11 @@ pub fn program(p: &Proc) -> String {
     p.comm.clone()
 }
 
+/// El programa que prepara un contenedor, ya dentro de él: aún no es lo que se pidió.
+fn launcher(p: &Proc) -> bool {
+    p.unit.starts_with("docker:") && (p.cmd.starts_with("runc init") || p.cmd.contains("/exe init") || p.comm.starts_with("runc") || p.comm == "crun")
+}
+
 fn unit_stem(u: &str) -> &str { u.trim_end_matches(".service") }
 
 /// Cuánto se parece el proceso a lo que pide el usuario: 0 nada, 3 exacto.
@@ -175,13 +180,34 @@ impl<'a> Ctx<'a> {
         &e[i.min(j)..j]
     }
 
+    /// ¿Cuelga directamente de la unidad? En cron.service, los trabajos no: cuelgan
+    /// de cron y no tienen nada que ver entre sí.
+    fn top_in_unit(&self, l: &Life) -> bool {
+        l.p.ppid <= 1 || self.w.get(l.p.ppid, l.p.start).is_none_or(|p| p.p.unit != l.p.unit)
+    }
+
     /// PID, descendientes y compañeros de unidad: el error puede sufrirlo un worker.
-    /// Solo los que seguían vivos poco antes de `t`.
+    /// Solo los que seguían vivos poco antes de `t`. Compartir unidad no basta: cron,
+    /// supervisord o un ejecutor de CI meten en la suya programas independientes.
     fn family(&self, l: &Life, t: i64) -> HashSet<u32> {
         let near = |x: &&Life| x.p.start <= t && x.end.is_none_or(|e| e >= l.p.start.max(t - 10 * MIN));
         let mut set = HashSet::from([l.p.pid]);
+        let mut above = vec![];
         if l.p.unit.ends_with(".service") {
-            set.extend(self.w.in_unit(&l.p.unit).filter(near).map(|x| x.p.pid));
+            let root = self.job_of(l, t).unwrap_or(l);
+            if !std::ptr::eq(root, l) {
+                // Un worker: su proceso principal, los intermedios y los que son como él.
+                for x in self.w.ancestors(l.p.ppid, l.p.start) {
+                    above.push(x.p.pid);
+                    if x.p.pid == root.p.pid {
+                        break;
+                    }
+                }
+                let me = program(&l.p);
+                set.extend(self.w.in_unit(&l.p.unit).filter(near).filter(|x| x.p.ppid == l.p.ppid && program(&x.p) == me).map(|x| x.p.pid));
+            } else if self.top_in_unit(l) {
+                set.extend(self.w.in_unit(&l.p.unit).filter(near).filter(|x| self.job_of(x, t).is_some_and(|r| self.top_in_unit(r))).map(|x| x.p.pid));
+            }
         }
         let mut todo: Vec<u32> = set.iter().copied().collect();
         while let Some(p) = todo.pop() {
@@ -191,6 +217,7 @@ impl<'a> Ctx<'a> {
                 }
             }
         }
+        set.extend(above);
         set.remove(&1);
         set.remove(&0);
         set
@@ -214,7 +241,7 @@ impl<'a> Ctx<'a> {
         self.events(a, b).iter().filter(|e| match &e.k {
             Kind::Log { src, msg, .. } => {
                 fam.contains(&e.pid) && e.pid != 0
-                    || (!l.p.unit.is_empty() && *src == l.p.unit)
+                    || (!l.p.unit.is_empty() && *src == l.p.unit && (e.pid <= 1 || self.w.get(e.pid, e.t).is_none()))
                     || (src.starts_with('/') && names.iter().any(|n| mentions(src, n)))
                     || (matches!(src.as_str(), "kernel" | "systemd") || src.starts_with("/var/log/")) && names.iter().any(|n| mentions(msg, n))
             }
@@ -355,7 +382,7 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let Some(l) = self.job(e.pid, e.t) else { continue };
-            let k = if (l.p.unit.ends_with(".service") && !l.p.unit.starts_with("cron")) || l.p.unit.starts_with("docker:") { l.p.unit.clone() } else { format!("{} {}", l.p.pid, l.p.start) };
+            let k = if (l.p.unit.ends_with(".service") && self.top_in_unit(l)) || l.p.unit.starts_with("docker:") { l.p.unit.clone() } else { format!("{} {}", l.p.pid, l.p.start) };
             let g = by.entry(k).or_insert(G { n: 0, life: l, file: String::new(), first: e.t });
             g.n += if inodes { *creates as u64 } else { *bytes };
             if !file.is_empty() {
@@ -573,6 +600,9 @@ impl<'a> Ctx<'a> {
             match relay { Some(x) if *f0 > 1 => e = x, _ => break }
         }
         let Kind::Signal { sig, from, from_comm, .. } = &e.k else { return };
+        if launcher(&l.p) && *from == l.p.ppid {
+            return; // el arranque ya había fallado: su padre solo recoge los restos
+        }
         let sn = sig_name(*sig);
         let mut steps = vec![Step { t: e.t, text: tr!("{from_comm} (pid {from}) envía {sn} a {name}", "{from_comm} (pid {from}) sends {sn} to {name}") }];
         // Un TERM de systemd obedece a una orden: buscarla.
@@ -646,7 +676,8 @@ impl<'a> Ctx<'a> {
                 Some(p) if bind.is_some() => Step { t: e.t, text: tr!("{name} intenta usar el puerto {p} y ya está ocupado", "{name} tries to use port {p}, already taken") },
                 _ => self.log_step(e),
             }];
-            let holder = port.and_then(|p| listeners_at(self.d, e.t).into_iter().find(|x| x.port == p && !fam.contains(&x.pid)));
+            let net = match &e.k { Kind::Err { ns, .. } => *ns, _ => 0 };
+            let holder = port.and_then(|p| listeners_at(self.d, e.t).into_iter().filter(|x| x.port == p && same_net(x.ns, net) && !fam.contains(&x.pid)).min_by_key(|x| x.ns != net));
             let hl = holder.as_ref().and_then(|h| self.job(h.pid, e.t));
             let culprit = hl.map_or_else(|| holder.as_ref().map_or_else(String::new, |h| h.comm.clone()), |h| label(&h.p));
             let ps = port.map_or_else(|| "?".into(), |p: u16| p.to_string());
@@ -716,7 +747,7 @@ impl<'a> Ctx<'a> {
         }
 
         // El propio lanzador del contenedor, que no encontró qué ejecutar dentro.
-        if l.p.unit.starts_with("docker:") && l.code != 0 && (l.p.cmd.starts_with("runc init") || l.p.cmd.contains("/exe init") || l.p.comm.starts_with("runc")) {
+        if l.failed() && launcher(&l.p) {
             let name = label(&l.p);
             // Lo que ese lanzador no pudo abrir engaña. El código con que acaba la
             // orden que creó el contenedor, no.
@@ -801,13 +832,13 @@ impl<'a> Ctx<'a> {
         let name = label(&l.p);
         let mut seen = HashSet::new();
         for e in self.events(t - MIN, t + 500).iter().rev().filter(|e| fam.contains(&e.pid)) {
-            let Kind::ConnFail { port, addr, .. } = &e.k else { continue };
+            let Kind::ConnFail { port, addr, ns, .. } = &e.k else { continue };
             if !seen.insert((*port, addr.clone())) || seen.len() > 5 {
                 continue;
             }
             let local = addr.starts_with("127.") || addr == "::1" || addr == "0.0.0.0" || addr == "::";
             let lst = listeners_at(self.d, e.t);
-            if local && lst.iter().any(|x| x.port == *port) {
+            if local && lst.iter().any(|x| x.port == *port && same_net(x.ns, *ns)) {
                 continue; // p. ej. ::1 falla y 127.0.0.1 funciona
             }
             let dest = if addr.contains(':') { format!("[{addr}]:{port}") } else { format!("{addr}:{port}") };
@@ -817,7 +848,7 @@ impl<'a> Ctx<'a> {
             let near = t - e.t < 10_000;
             let score = if near { if told { 0.94 } else { 0.86 } } else { 0.55 };
             // ¿Quién escuchaba ahí antes, y por qué dejó de hacerlo?
-            let closed = self.events(e.t - DAY, e.t).iter().rev().find(|x| matches!(&x.k, Kind::Listen { port: p, open: false, .. } if p == port) && (local || self.w.get(x.pid, x.t).is_some()));
+            let closed = self.events(e.t - DAY, e.t).iter().rev().find(|x| matches!(&x.k, Kind::Listen { port: p, open: false, ns: n, .. } if p == port && (!local || same_net(*n, *ns))) && (local || self.w.get(x.pid, x.t).is_some()));
             let boxed = l.p.unit.starts_with("docker:");
             // Entre contenedores no consta de quién es cada IP. Solo se señala a otro
             // contenedor si era el único que atendía ese puerto.
@@ -1019,7 +1050,7 @@ impl<'a> Ctx<'a> {
     /// Muertes que importan, de todo o de lo que pida `target`. Las de una misma
     /// racha (un servicio que reintenta) cuentan una vez, por la primera.
     pub fn deaths(&self, target: Option<&str>, from: i64, to: i64) -> Vec<&Life> {
-        let mut v: Vec<&Life> = self.w.lives.iter().filter(|l| !l.replaced && l.end.is_some_and(|e| e >= from && e <= to) && l.p.comm != "blackbox").collect();
+        let mut v: Vec<&Life> = self.w.lives.iter().filter(|l| !l.replaced && l.end.is_some_and(|e| e >= from && e <= to) && l.p.comm != "blackbox" && !self.failed_exec(l)).collect();
         match target {
             Some(tg) => {
                 let top = v.iter().map(|l| matches(&l.p, tg)).max().unwrap_or(0);
@@ -1062,6 +1093,12 @@ impl<'a> Ctx<'a> {
             }
         }
         out
+    }
+
+    /// Un `docker exec` que no encontró su programa: el contenedor sigue como estaba.
+    fn failed_exec(&self, l: &Life) -> bool {
+        let end = l.end.unwrap_or(i64::MAX);
+        launcher(&l.p) && self.w.lives.iter().any(|x| x.p.unit == l.p.unit && x.p.start < l.p.start && x.end.is_none_or(|e| e > end) && !launcher(&x.p))
     }
 
     fn orderly(&self, l: &Life) -> bool { matches!(l.sig, 1 | 2 | 15) || l.code == 143 || l.code == 130 }
@@ -1192,10 +1229,12 @@ impl<'a> Ctx<'a> {
     /// Un servicio que falla sin llegar a tener proceso.
     fn unit_failure(&self, target: &str, a: i64, b: i64, at: i64) -> Option<Report> {
         let tg = target.trim_end_matches(".service");
-        let (e, unit, detail) = self.events(a, b).iter().filter_map(|e| match &e.k {
-            Kind::Unit { unit, state, detail } if matches!(state.as_str(), "failed" | "start_failed" | "exited") && stem(unit) == tg => Some((e, unit, detail)),
+        let find = |name: fn(&str) -> &str| self.events(a, b).iter().filter_map(|e| match &e.k {
+            Kind::Unit { unit, state, detail } if matches!(state.as_str(), "failed" | "start_failed" | "exited") && name(unit).eq_ignore_ascii_case(tg) => Some((e, unit, detail)),
             _ => None,
-        }).min_by_key(|x| (x.0.t - at).abs())?;
+        }).min_by_key(|x| (x.0.t - at).abs());
+        // Entero primero: en «php8.2-fpm» el punto es parte del nombre.
+        let (e, unit, detail) = find(unit_stem).or_else(|| find(stem))?;
         let fake = Life { p: Proc { comm: tg.into(), cmd: tg.into(), unit: unit.clone(), start: e.t, ..Default::default() }, end: Some(e.t), code: 1, sig: 0, known: true, last_open: None, t_seen: e.t, replaced: false };
         let mut rep = Report {
             symptom: Some(Symptom { t: e.t, pid: 0, name: tg.into(), text: tr!("{unit} falla ({detail})", "{unit} fails ({detail})"), kind: "unit" }),
@@ -1352,6 +1391,85 @@ mod tests {
         // Mismo cambio, pero después arrancó bien una vez.
         ev.splice(3.., [ex(62_000, 11, 1, "/usr/bin/miapp"), exit(200_000, 11, 0, 0), ex(900_000, 12, 1, "/usr/bin/miapp"), exit(900_500, 12, 1, 0)]);
         assert!(run(ev, "miapp").best.is_none());
+    }
+
+    fn in_unit(mut v: Vec<Event>, unit: &str) -> Vec<Event> {
+        for e in &mut v {
+            if let Kind::Exec { p } = &mut e.k { p.unit = unit.into(); }
+        }
+        v
+    }
+    fn enospc(t: i64, pid: u32) -> Event {
+        Event { t, pid, k: Kind::Err { errno: 28, call: "write".into(), comm: "x".into(), count: 1, arg: String::new(), ns: 0 } }
+    }
+
+    /// Dos trabajos de cron comparten unidad, no averías.
+    #[test]
+    fn la_unidad_no_mezcla_programas_ajenos() {
+        let jobs = || vec![ex(500, 9, 1, "/usr/sbin/cron -f"), ex(1000, 10, 9, "/usr/bin/miapp"), ex(1000, 20, 9, "/usr/bin/vecino"), ex(1000, 30, 9, "/usr/bin/asesino")];
+        let mut v = jobs();
+        v.extend([enospc(49_000, 20), exit(50_000, 10, 1, 0)]);
+        assert!(run(in_unit(v, "cron.service"), "miapp").best.is_none(), "el disco lleno es del vecino");
+        let mut v = jobs();
+        v.extend([Event { t: 50_000, pid: 10, k: Kind::Signal { sig: 15, from: 30, from_comm: "asesino".into(), kernel: false } }, exit(50_001, 10, 0, 15)]);
+        assert_eq!(run(in_unit(v, "cron.service"), "miapp").best.unwrap().culprit, "asesino");
+    }
+
+    /// Pero en un servicio normal el error de un worker, o de un ayudante, sí cuenta.
+    #[test]
+    fn la_unidad_reune_a_los_del_mismo_servicio() {
+        let v = vec![ex(1000, 10, 1, "/usr/bin/miapp"), ex(1100, 11, 10, "/usr/bin/worker"), enospc(49_000, 11), exit(50_000, 10, 1, 0)];
+        assert_eq!(run(in_unit(v, "miapp.service"), "miapp").best.unwrap().cause, "disk_full");
+        let v = vec![ex(1000, 10, 1, "/usr/bin/miapp"), ex(1100, 11, 1, "/usr/bin/ayudante"), enospc(49_000, 11), exit(50_000, 10, 1, 0)];
+        assert_eq!(run(in_unit(v, "miapp.service"), "miapp").best.unwrap().cause, "disk_full");
+    }
+
+    #[test]
+    fn servicio_con_punto_en_el_nombre() {
+        let u = |unit: &str| Event { t: 50_000, pid: 0, k: Kind::Unit { unit: unit.into(), state: "failed".into(), detail: "exit-code".into() } };
+        for (unit, tg) in [("php8.2-fpm.service", "php8.2-fpm"), ("php8.2-fpm.service", "PHP8.2-fpm.service"), ("datos.mount", "datos")] {
+            assert!(run(vec![ex(1000, 10, 1, "/usr/bin/otro"), u(unit)], tg).symptom.is_some(), "{unit}");
+        }
+    }
+
+    /// El lanzador muere ya dentro del contenedor: runc en Docker, crun en Podman.
+    #[test]
+    fn contenedor_sin_su_programa() {
+        for (cli, launcher) in [("docker", "runc init"), ("podman", "/usr/bin/crun --systemd-cgroup create")] {
+            let mut v = vec![ex(1000, 10, 1, &format!("{cli} run -d --name roto mini /bin/noexiste"))];
+            v.push(ex(1090, 12, 1, launcher));
+            v.extend(in_unit(vec![ex(1100, 11, 12, launcher)], "docker:roto"));
+            // Según quién llegue antes, muere solo o lo remata su padre.
+            let kill = Event { t: 1100, pid: 11, k: Kind::Signal { sig: 9, from: 12, from_comm: "crun".into(), kernel: false } };
+            for end in [vec![exit(1101, 11, 1, 0)], vec![kill, exit(1101, 11, 0, 9)]] {
+                let mut v = v.clone();
+                v.extend(end);
+                v.push(exit(1150, 10, 127, 0));
+                let b = run(v, "roto").best.unwrap();
+                assert_eq!((b.cause, b.culprit.as_str()), ("file_missing", "roto"), "{cli}");
+            }
+        }
+    }
+
+    #[test]
+    fn un_exec_fallido_no_es_una_averia() {
+        for (cli, l) in [("docker", "runc init"), ("podman", "/usr/bin/crun exec")] {
+            let mut v = in_unit(vec![ex(1000, 10, 1, "/usr/bin/servidor")], "docker:web");
+            v.push(ex(60_000, 20, 1, &format!("{cli} exec web /bin/nope")));
+            v.extend(in_unit(vec![ex(60_100, 21, 1, l)], "docker:web"));
+            v.extend([exit(60_101, 21, 1, 0), exit(60_150, 20, 127, 0)]);
+            let d = Data { events: v, ..Default::default() };
+            assert!(Ctx::new(&d).incidents(0, 70_000).is_empty(), "{cli}");
+            assert!(Ctx::new(&d).why(Some("web"), None, 0, 70_000).best.is_none(), "{cli}");
+        }
+    }
+
+    #[test]
+    fn el_puerto_de_otro_contenedor_no_estorba() {
+        let l = |pid, ns| Event { t: 2000, pid, k: Kind::Listen { port: 80, addr: "0.0.0.0".into(), open: true, ns } };
+        let v = vec![ex(1000, 10, 1, "/usr/bin/servidor"), ex(1000, 20, 1, "/usr/bin/encaja"), l(10, 1), l(20, 2), ex(3000, 30, 1, "/usr/bin/miapp"),
+            Event { t: 3100, pid: 30, k: Kind::Err { errno: 98, call: "bind".into(), comm: "miapp".into(), count: 1, arg: ":80".into(), ns: 1 } }, exit(3200, 30, 1, 0)];
+        assert_eq!(run(v, "miapp").best.unwrap().culprit, "servidor");
     }
 
     #[test]

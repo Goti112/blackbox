@@ -33,7 +33,23 @@ pub struct Proc {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct Listener { pub port: u16, pub addr: String, pub pid: u32, pub comm: String }
+pub struct Listener {
+    pub port: u16,
+    pub addr: String,
+    pub pid: u32,
+    pub comm: String,
+    /// Espacio de red: cada contenedor tiene su propio puerto 80. 0 si no consta.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ns: u32,
+}
+
+/// Con uno sin identificar no se puede descartar que sea el mismo.
+impl Listener {
+    /// El nombre no cuenta: la sonda da el del hilo y /proc el del proceso.
+    pub fn same_socket(&self, o: &Listener) -> bool { (self.port, &self.addr, self.ns, self.pid) == (o.port, &o.addr, o.ns, o.pid) }
+}
+
+pub fn same_net(a: u32, b: u32) -> bool { a == b || a == 0 || b == 0 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -45,7 +61,7 @@ pub enum Kind {
     Start { version: String, host: String, kernel: String, boot: String, ebpf: bool },
     Stop,
     /// Foto completa al abrir cada segmento, para no depender de los anteriores.
-    Snapshot { procs: Vec<Proc>, listeners: Vec<Listener> },
+    Snapshot { procs: Vec<Proc>, listeners: Vec<Listener>, #[serde(default)] host: String },
     /// Quién es cada UID en la máquina grabada: donde se analice puede ser otro.
     Users { names: Vec<(u32, String)> },
     Exec { #[serde(flatten)] p: ExecInfo },
@@ -60,9 +76,9 @@ pub enum Kind {
     },
     Signal { sig: i32, from: u32, from_comm: String, #[serde(default, skip_serializing_if = "no")] kernel: bool },
     Oom { comm: String, by: u32 },
-    Listen { port: u16, addr: String, open: bool },
-    ConnFail { port: u16, addr: String, comm: String },
-    Err { errno: i32, call: String, comm: String, count: u32, #[serde(default, skip_serializing_if = "String::is_empty")] arg: String },
+    Listen { port: u16, addr: String, open: bool, #[serde(default, skip_serializing_if = "is_zero")] ns: u32 },
+    ConnFail { port: u16, addr: String, comm: String, #[serde(default, skip_serializing_if = "is_zero")] ns: u32 },
+    Err { errno: i32, call: String, comm: String, count: u32, #[serde(default, skip_serializing_if = "String::is_empty")] arg: String, #[serde(default, skip_serializing_if = "is_zero")] ns: u32 },
     Write { mount: String, bytes: u64, #[serde(default, skip_serializing_if = "is_zero")] creates: u32, comm: String, #[serde(default, skip_serializing_if = "String::is_empty")] file: String },
     File {
         path: String,

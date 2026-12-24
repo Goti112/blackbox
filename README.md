@@ -60,12 +60,12 @@ Disco o inodos llenos, falta de memoria (y si el muerto era inocente), señales 
 |---|---|
 | Primer conjunto reservado, primera ejecución | 33 de 42; 3 errores con confianza alta |
 | Segundo conjunto reservado, primera ejecución | 56 de 60; en los otros 4 dijo «no lo sé» |
-| Los tres conjuntos, versión actual | 205 de 205, contando como válido «no lo sé» en un escenario |
-| Sin eBPF | 28 de 50; ningún error con confianza alta |
+| Los tres conjuntos, versión actual, en GitHub Actions | 152 de 152 (50, 42 y 60), contando como válido «no lo sé» en un escenario |
+| Sin eBPF (versión anterior) | 28 de 50; ningún error con confianza alta |
 
-Las dos primeras filas miden averías que las reglas no habían visto; la tercera no, porque los fallos se corrigieron después. Tras el segundo conjunto se arreglaron también errores del grabador. **Los escenarios los escribió quien escribió las reglas**, así que en tu servidor espera menos. Las primeras ejecuciones están en `bench/reserva-1.json` y `bench/reserva2-1.json`.
+Las dos primeras filas miden averías que las reglas no habían visto; la tercera no, porque los fallos se corrigieron después. Tras el segundo conjunto se arreglaron también errores del grabador. **Los escenarios los escribió quien escribió las reglas**, así que en tu servidor espera menos. La primera vez que el banco corrió en GitHub acertó 22 de 49: allí todo comparte un mismo `.service` y el motor mezclaba programas que no tenían relación, como haría con los trabajos de cron. Ya está corregido, y la CI repite los tres conjuntos en cada cambio. Las primeras ejecuciones están en `bench/reserva-1.json` y `bench/reserva2-1.json`.
 
-Además se probó en Ubuntu 24.04 (kernel 6.8, x86_64 y ARM64 emulados) con systemd, nginx, redis y cron. En x86_64, también con Docker, reinicios y cortes de corriente.
+Además, la versión anterior a la última revisión se probó en Ubuntu 24.04 (kernel 6.8, x86_64 y ARM64 emulados) con systemd, nginx, redis y cron. En x86_64, también con Docker, reinicios y cortes de corriente. Las sondas actuales se han cargado en x86_64; las de ARM64 compilan, pero no se han vuelto a probar.
 
 ## Cuánto cuesta
 
@@ -79,10 +79,10 @@ Medido en una máquina virtual de 4 núcleos:
 
 ## Límites
 
-- **Secretos.** Tapa contraseñas y claves por el nombre, y no guarda el contenido de archivos privados (`.env`, `*.key`, los que no son legibles por todos). Es una red de seguridad, no una garantía: revisa un informe antes de compartirlo. `bench/secretos.sh` lo comprueba.
+- **Secretos.** Tapa contraseñas y claves por el nombre, y no guarda el contenido de archivos privados (`.env`, `*.key`, los que no son legibles por todos). Es una red de seguridad, no una garantía: revisa un informe antes de compartirlo (se crea legible solo para su dueño). `bench/secretos.sh` lo comprueba.
 - **Sin eBPF** (kernel sin BTF o contenedor sin permisos) usa el proc connector y `/proc`: ve quién muere, pero no quién envió la señal ni qué llamada falló.
 - **Una sola máquina.** Si la causa está en otro servidor, solo verás que no se pudo conectar.
-- **Contenedores.** Probado con Docker 29 y con Podman 4.9, con root y sin root, en seis averías distintas (`bench/docker.sh`); no con Kubernetes. Cuando un contenedor pierde a otro, solo lo nombra si era el único que atendía ese puerto.
+- **Contenedores.** La CI provoca siete averías distintas con Docker y con Podman (`bench/docker.sh`), con root, y comprueba que un `exec` fallido no cuenta como avería. Podman sin root se probó en una versión anterior; Kubernetes, nunca. Cuando un contenedor pierde a otro, solo lo nombra si era el único que atendía ese puerto.
 - La lógica interna de un programa no se ve: si falla por un bug propio, enseña su último error con confianza baja.
 - Un corte de luz, un reset y un kernel colgado se ven igual.
 

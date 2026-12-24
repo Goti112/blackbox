@@ -131,6 +131,12 @@ def cfg(p): return dict(l.strip().split("=", 1) for l in open(p) if "=" in l)
             (BASE / f"img{self.id}").unlink(missing_ok=True)
 
 
+def no_swap(cg):
+    """Sin esto, llegar al límite de memoria tarda minutos: antes se llena el swap."""
+    if (cg / "memory.swap.max").exists():
+        (cg / "memory.swap.max").write_text("0")
+
+
 def expect(target, t, causes, culprit=None):
     return dict(target=target, t=t, causes=[causes] if isinstance(causes, str) else causes, culprit=culprit)
 
@@ -372,6 +378,7 @@ def oom_cgroup(e):
     cg.mkdir()
     lim = cg / ("memory.limit_in_bytes" if (cg / "memory.limit_in_bytes").exists() else "memory.max")
     lim.write_text(str(120 << 20))
+    no_swap(cg)
     app = e.app("l = []\nwhile True: l.append(bytearray(b'x' * (4 << 20))); time.sleep(0.05)")
     p = e.start("/bin/bash", "-c", f"echo $$ > {cg}/cgroup.procs; exec {app}")
     return expect(e.name, e.wait_end(p), "oom", e.name)
@@ -510,14 +517,24 @@ def main():
     rec = BASE / "rec"
     log = open(BASE / "recorder.log", "w")
     bb = subprocess.Popen([a.bin, "--dir", str(rec), "record", "--interval", "1000", "--log", f"{BASE}/logs/*.log", *(["--no-ebpf"] if a.no_ebpf else [])], stderr=log)
-    time.sleep(1.5)
+    # Romper cosas antes de que empiece a grabar no mide nada. Está listo cuando
+    # consta la primera muestra.
+    began = time.time()
+    while True:
+        r = subprocess.run([a.bin, "--dir", str(rec), "at", "-0s", "--json"], capture_output=True, text=True)
+        if r.returncode == 0 and json.loads(r.stdout)["sampled"]:
+            break
+        if bb.poll() is not None or time.time() - began > 60:
+            sys.exit("el grabador no arranca:\n" + (BASE / "recorder.log").read_text())
+        time.sleep(0.2)
+    print(f"Grabador listo en {time.time() - began:.1f} s")
     rng = random.Random(a.seed)
     stop = threading.Event()
     noise = threading.Thread(target=decoys, args=(random.Random(a.seed + 1), stop))
     noise.start()
     plan = [pool[i % len(pool)] for i in range(a.n)]
     rng.shuffle(plan)
-    rows = []
+    rows, broken = [], 0
 
     def one(i, fn, seed):
         e = Env(random.Random(seed))
@@ -537,6 +554,7 @@ def main():
                 try:
                     rows.append(f.result())
                 except Exception as err:
+                    broken += 1
                     print(f"  ! {futs[f]}: el escenario no se pudo montar: {err!r}")
     finally:
         stop.set()
@@ -571,11 +589,14 @@ def main():
     secs = (int(cpu[11]) + int(cpu[12])) / os.sysconf("SC_CLK_TCK")
     print(f"\nAciertos (causa Y culpable): {good}/{total} = {100 * good / max(total, 1):.1f} %")
     print(f"Errores con confianza alta: {sure_wrong}   ·   Causas inventadas en controles: {invented}/{controls}")
+    # Sin sondas se mide otra cosa: que no pase inadvertido.
+    ebpf = "eBPF: sí" in (BASE / "recorder.log").read_text()
+    print(f"eBPF: {'sí' if ebpf else 'no'}   ·   Escenarios sin montar: {broken}")
     print(f"Grabador: {secs:.1f} s de CPU, {int(rss) // 1024} MB")
     if a.out:
-        Path(a.out).write_text(json.dumps(dict(seed=a.seed, set=a.set, ebpf=not a.no_ebpf, total=total, good=good, sure_wrong=sure_wrong, invented=invented, controls=controls, rows=rows), indent=1, ensure_ascii=False))
+        Path(a.out).write_text(json.dumps(dict(seed=a.seed, set=a.set, ebpf=ebpf, broken=broken, total=total, good=good, sure_wrong=sure_wrong, invented=invented, controls=controls, rows=rows), indent=1, ensure_ascii=False))
     subprocess.run("rm -rf /etc/bbx-bench; rmdir /srv/bbx* /sys/fs/cgroup/memory/bbx* 2>/dev/null", shell=True)
-    return 0 if good == total else 1
+    return 0 if good == total and not broken and ebpf != a.no_ebpf else 1
 
 
 if __name__ == "__main__":
