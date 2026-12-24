@@ -141,9 +141,9 @@ fn api(dir: &Path, name: &str, q: &HashMap<String, String>) -> Result<Value, Str
             Ok(around(&load(t - 60_000, t + 30_000, &|_| false)?, t))
         }
         "why" => {
-            // Un día, como en la terminal, hasta donde esté mirando la página.
+            // Lo que esté mirando la página y, como en la terminal, un día por lo menos.
             let to = num("to").unwrap_or_else(|_| now_ms());
-            let from = to - 86_400_000;
+            let from = num("from").unwrap_or(to).min(to - 86_400_000);
             let d = load(from, to, &analyze::wants)?;
             let t = q.get("target").map(String::as_str).filter(|t| !t.is_empty());
             serde_json::to_value(Ctx::new(&d).why(t, None, from, to)).map_err(|e| e.to_string())
@@ -260,8 +260,15 @@ pub fn report(dir: &Path, out: &Path, a: i64, b: i64) -> Result<(), String> {
 
 /// Solo legible por su dueño, como la grabación. Se escribe aparte y se renombra:
 /// así no se sigue un enlace que otro haya dejado en /tmp ni se heredan permisos.
+/// Un dispositivo (/dev/stdout, una tubería propia) no se puede sustituir: se escribe en él.
 fn write_private(out: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let dir = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+    let device = (dir.starts_with("/dev") && !dir.starts_with("/dev/shm")) || dir.starts_with("/proc")
+        || std::fs::symlink_metadata(out).is_ok_and(|m| !m.is_file() && !m.is_symlink() && !m.is_dir() && m.uid() == unsafe { libc::geteuid() });
+    if device {
+        return std::fs::OpenOptions::new().write(true).truncate(true).open(out)?.write_all(data);
+    }
     let mut name = std::ffi::OsString::from(".");
     name.push(out.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
     name.push(format!(".{}", random_hex(6).map_err(std::io::Error::other)?));
@@ -293,6 +300,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(d.join("ajeno")).unwrap(), "intacto");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
         std::fs::remove_dir_all(d).unwrap();
+        use std::os::unix::fs::FileTypeExt;
+        write_private(Path::new("/dev/null"), b"x").unwrap();
+        assert!(std::fs::metadata("/dev/null").unwrap().file_type().is_char_device(), "sigue siendo el dispositivo");
     }
     #[test]
     fn resumen_conserva_picos_y_huecos() {

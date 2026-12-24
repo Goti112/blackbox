@@ -36,6 +36,12 @@ fn url_creds(s: &str, cut: bool) -> String {
         let word = &tail[..tail.find(|c: char| c.is_whitespace() || c == '"' || c == '\'').unwrap_or(tail.len())];
         let end = word.find(['/', '?', '#']).unwrap_or(word.len());
         let auth = &word[..end];
+        let web = scheme.ends_with("http") || scheme.ends_with("https");
+        let whole = cut && word.len() == tail.len(); // el corte cae en esta dirección
+        // `u:12/x@h`: lo que parece un puerto es el principio de una clave. En la web
+        // hay `@` corrientes, en la consulta o en `/@autor/paquete`.
+        let path = if web { word[end..].split(['?', '#']).next().unwrap_or("") } else { &word[end..] };
+        let late = !auth.starts_with('[') && !path.starts_with("/@") && (path.contains('@') || (whole && !web && !path.is_empty()));
         let mut next = end;
         if let Some(at) = auth.rfind('@') {
             let user = &auth[..at];
@@ -45,11 +51,11 @@ fn url_creds(s: &str, cut: bool) -> String {
                 None => out += user,
             }
             out += &auth[at..];
-        } else if let Some(c) = auth.find(':').filter(|_| !only_ports(auth) || (cut && word.len() == tail.len() && end == word.len())) {
+        } else if let Some(c) = auth.find(':').filter(|_| !only_ports(auth) || late || (whole && end == word.len())) {
             // Clave con una barra sin codificar, o dirección cortada antes de la `@`.
             out += &auth[..c];
             out += ":***";
-            next = word.rfind('@').unwrap_or(end);
+            next = word.rfind('@').unwrap_or(if whole { word.len() } else { end });
         } else if cut && end == tail.len() && token_user(&scheme, auth) {
             out += "***";
         } else {
@@ -80,8 +86,11 @@ fn args_of(a: &[String], cut: bool) -> String {
         } else if x.starts_with("pass:") {
             out.push("pass:***".into()); // openssl
         } else {
-            hide = i > 0 && x.starts_with('-') && sensitive(x);
-            out.push(url_creds(x, cut));
+            // `{"password":"x"}`, `X-Api-Key:x`, `https://h/?a=1&token=x`
+            let r = if i > 0 { line_of(x, cut) } else { url_creds(x, cut) };
+            // `--password x`: si la clave no iba pegada, es el argumento siguiente.
+            hide = i > 0 && x.starts_with('-') && sensitive(x) && r == *x;
+            out.push(r);
         }
     }
     short_flags(&mut out);
@@ -222,9 +231,19 @@ mod tests {
         for x in ["bypass=on", "passenger: 3", "http://h:80/a", "mongodb://a:1,b:2/db", "ssh://git@h/r", "http://[::1]:80/", "first pass ok"] {
             assert_eq!(line(x), x);
         }
+        for x in ["{\"password\":\"x1\"}", "X-Api-Key:x1", "-HX-Api-Key:x1", "https://h/?user=1&token=x1", "--data={\"secret\":\"x1\"}", "postgres://u:12/x1@h/db", "https://u:12/x1@h/db", "amqp://u:x1?x1@h"] {
+            let r = a(&format!("app|{x}|fin"));
+            assert!(!r.contains("x1") && r.ends_with(" fin"), "{x} → {r}");
+        }
+        for x in ["http://h:80/login?mail=a@b.es", "http://h:80/@autor/paquete", "postgres://h:5432/db", "--port=80", "-v|/a:/b", "k=v", "https://h/a?b=1"] {
+            assert_eq!(a(&format!("app|{x}")), format!("app {}", x.replace('|', " ")));
+        }
         // Cortadas a 255 bytes: ya no se ve la `@`.
         let c = |s: &str| args_cut(&s.split('|').map(String::from).collect::<Vec<_>>());
         assert_eq!(c("app|--db|postgres://u:x1"), "app --db postgres://u:***");
+        assert_eq!(c("app|postgres://u:ab/x1"), "app postgres://u:***");
+        assert_eq!(c("app|postgres://u:12/x1"), "app postgres://u:***");
+        assert_eq!(c("app|http://h:80/una/ruta"), "app http://h:80/una/ruta");
         assert_eq!(c("app|postgres://u:12"), "app postgres://u:***");
         assert_eq!(c("git|clone|https://x1"), "git clone https://***");
         assert_eq!(c("sh|-c|app postgres://u:x1"), "sh -c app postgres://u:***");

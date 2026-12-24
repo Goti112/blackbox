@@ -353,9 +353,9 @@ impl Recorder {
                     self.ev(t, r.pid, Kind::ConnFail { port: r.dport, addr, comm, ns: r.netns });
                 } else {
                     let open = r.b == LISTEN;
-                    let l = Listener { port: r.sport, addr: addr.clone(), pid: r.pid, comm: r.comm(), ns: r.netns };
+                    let l = Listener { port: r.sport, addr: addr.clone(), pid: r.pid, comm: self.procs.get(&r.pid).map_or_else(|| r.comm(), |e| e.p.comm.clone()), ns: r.netns };
                     // Abierta mientras se hacía el recorrido inicial: ya está contada.
-                    let known = open && t <= self.scanned && self.listeners.contains(&l);
+                    let known = open && t <= self.scanned && self.listeners.iter().any(|x| x.same_socket(&l));
                     let gone = if known { None } else { crate::world::apply_listen(&mut self.listeners, l, open) };
                     let pid = gone.map_or(r.pid, |l| l.pid);
                     self.ev(t, pid, Kind::Listen { port: r.sport, addr, open, ns: r.netns });

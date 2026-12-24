@@ -44,6 +44,11 @@ pub struct Listener {
 }
 
 /// Con uno sin identificar no se puede descartar que sea el mismo.
+impl Listener {
+    /// El nombre no cuenta: la sonda da el del hilo y /proc el del proceso.
+    pub fn same_socket(&self, o: &Listener) -> bool { (self.port, &self.addr, self.ns, self.pid) == (o.port, &o.addr, o.ns, o.pid) }
+}
+
 pub fn same_net(a: u32, b: u32) -> bool { a == b || a == 0 || b == 0 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

@@ -687,10 +687,11 @@ pub fn recording(dir: &Path) -> bool {
 /// procesos vivos, puertos y último valor de cada medida.
 fn trim(d: &mut Data, t0: i64) {
     let live = d.series.get("tick").and_then(|s| s[..s.partition_point(|p| p.0 <= t0)].last()).is_some_and(|p| t0 - p.0 <= 70_000);
+    // Lo que pase justo en `t0` se queda como evento: aquí se contaría dos veces.
     let state = live.then(|| {
-        let procs = crate::world::World::build(d).alive(t0).map(|l| l.p.clone()).collect();
+        let procs = crate::world::World::build(d).alive(t0 - 1).map(|l| l.p.clone()).collect();
         let host = d.events.iter().rev().find_map(host_of).unwrap_or_default();
-        crate::model::Kind::Snapshot { procs, listeners: crate::world::listeners_at(d, t0), host }
+        crate::model::Kind::Snapshot { procs, listeners: crate::world::sockets_at(d, t0 - 1), host }
     });
     let mut names: BTreeMap<u32, String> = BTreeMap::new();
     for e in d.events.iter().take_while(|e| e.t < t0) {
@@ -980,6 +981,26 @@ mod tests {
         // Un instante posterior a lo último grabado: se llega al último estado.
         let at = |t| { let x = load(&d, state_from(&d, t).unwrap(), t, &|_| true).unwrap(); x.at("a", t) };
         assert_eq!((at(5000), at(900_000)), (Some(7), Some(7)));
+        fs::remove_dir_all(d).unwrap();
+        fs::remove_dir_all(o).unwrap();
+    }
+
+    #[test]
+    fn exportar_cuenta_bien_los_puertos() {
+        let (d, o) = (tmp("puertos"), tmp("puertos-exp"));
+        let mut w = Writer::open(&d, lim(), 0).unwrap();
+        let mut l = |t, port, open| w.event(&Event { t, pid: 5, k: Kind::Listen { port, addr: "::".into(), open, ns: 1 } });
+        l(10, 80, true);
+        l(20, 80, true);
+        l(1000, 90, true);
+        l(1500, 80, false);
+        l(1600, 90, false);
+        w.sample(900, &[("tick".into(), 1)]);
+        w.sample(2000, &[("tick".into(), 1)]);
+        w.close(2000);
+        export(&d, &o, 1000, 3000).unwrap();
+        let ports = |d: &Path| crate::world::listeners_at(&all(d), 1700).iter().map(|l| l.port).collect::<Vec<_>>();
+        assert_eq!((ports(&d), ports(&o)), (vec![80], vec![80]));
         fs::remove_dir_all(d).unwrap();
         fs::remove_dir_all(o).unwrap();
     }

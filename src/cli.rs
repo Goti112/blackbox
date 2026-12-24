@@ -203,6 +203,9 @@ pub fn main() -> Result<(), String> {
         Cmd::Report { out, range } => {
             let (a, b) = resolve(&range, 3_600_000)?;
             crate::web::report(&dir, &out, a, b)?;
+            if out.starts_with("/dev") || out.starts_with("/proc") {
+                return Ok(()); // el informe va a otro programa: los permisos no son cosa nuestra
+            }
             let o = out.display();
             println!("{}", tr!("{o} listo. Contiene órdenes, rutas y logs: revísalo antes de compartirlo. Solo puede leerlo su dueño.", "{o} ready. It contains commands, paths and logs: review it before sharing. Only its owner can read it."));
             Ok(())

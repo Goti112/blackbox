@@ -150,6 +150,13 @@ pub fn apply_listen(v: &mut Vec<Listener>, l: Listener, open: bool) -> Option<Li
 
 /// Puertos en escucha en el instante `t`.
 pub fn listeners_at(d: &Data, t: i64) -> Vec<Listener> {
+    let mut v = sockets_at(d, t);
+    v.dedup_by(|a, b| a.same_socket(b));
+    v
+}
+
+/// Igual, pero con cada socket: un proceso puede tener varios en el mismo puerto.
+pub fn sockets_at(d: &Data, t: i64) -> Vec<Listener> {
     let mut v: Vec<Listener> = vec![];
     let mut names: HashMap<u32, String> = HashMap::new();
     for e in d.events.iter().take_while(|e| e.t <= t) {
@@ -167,13 +174,17 @@ pub fn listeners_at(d: &Data, t: i64) -> Vec<Listener> {
         }
     }
     v.sort_by(|a, b| (a.port, &a.addr, a.ns, a.pid).cmp(&(b.port, &b.addr, b.ns, b.pid)));
-    v.dedup_by(|a, b| (a.port, &a.addr, a.ns, a.pid) == (b.port, &b.addr, b.ns, b.pid));
     v
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn el_nombre_del_hilo_no_cuenta() {
+        let l = |comm: &str, pid| Listener { port: 80, addr: "::".into(), pid, comm: comm.into(), ns: 1 };
+        assert!(l("java", 5).same_socket(&l("http-nio-80", 5)) && !l("java", 5).same_socket(&l("java", 6)));
+    }
     #[test]
     fn puertos_por_espacio_de_red() {
         let l = |t, pid, open, ns| Event { t, pid, k: Kind::Listen { port: 80, addr: "0.0.0.0".into(), open, ns } };
