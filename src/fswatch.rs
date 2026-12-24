@@ -310,7 +310,7 @@ fn handle_of(c: &CString) -> Option<Vec<u8>> {
 fn read_base(p: &Path) -> Option<Base> {
     let m = fs::metadata(p).ok().filter(|m| m.is_file())?;
     // Lo que no puede leer cualquiera se considera privado: consta que cambió, no el qué.
-    let text = (m.size() <= MAX_TEXT && m.mode() & 0o004 != 0)
+    let text = (m.size() <= MAX_TEXT && m.mode() & 0o004 != 0 && !crate::redact::private_file(p))
         .then(|| fs::read(p).ok())
         .flatten()
         .filter(|b| !b.contains(&0))
@@ -320,21 +320,23 @@ fn read_base(p: &Path) -> Option<Base> {
 
 /// Diff mínimo de líneas, con secretos tapados y longitud acotada.
 fn diff(a: &str, b: &str) -> String {
+    let (ra, rb) = (crate::redact::text(a), crate::redact::text(b));
     let (a, b): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
     let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let suf = a[pre..].iter().rev().zip(b[pre..].iter().rev()).take_while(|(x, y)| x == y).count();
     let (a, b) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    let (ra, rb) = (&ra[pre..], &rb[pre..]); // se compara el original y se graba lo tapado
     let mut out: Vec<String> = vec![];
     let mut push = |c: char, l: &str| {
         if out.len() < 40 {
-            out.push(format!("{c}{}", crate::util::clip(&crate::redact::line(l), 200)));
+            out.push(format!("{c}{}", crate::util::clip(l, 200)));
         } else if out.len() == 40 {
             out.push("…".into());
         }
     };
     if a.len() * b.len() > 250_000 {
-        a.iter().for_each(|l| push('-', l));
-        b.iter().for_each(|l| push('+', l));
+        ra[..a.len()].iter().for_each(|l| push('-', l));
+        rb[..b.len()].iter().for_each(|l| push('+', l));
         return out.join("\n");
     }
     let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
@@ -348,10 +350,10 @@ fn diff(a: &str, b: &str) -> String {
         if i < a.len() && j < b.len() && a[i] == b[j] {
             (i, j) = (i + 1, j + 1);
         } else if i < a.len() && (j == b.len() || lcs[i + 1][j] >= lcs[i][j + 1]) {
-            push('-', a[i]);
+            push('-', &ra[i]);
             i += 1;
         } else {
-            push('+', b[j]);
+            push('+', &rb[j]);
             j += 1;
         }
     }
