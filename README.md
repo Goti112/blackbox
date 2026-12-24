@@ -74,6 +74,7 @@ Medido en una máquina virtual de 4 núcleos:
 - 14–17 MB de RAM y alrededor del 0,2 % de un núcleo en reposo.
 - Entre 50 y 130 ns más por llamada de escritura.
 - Unos 35 MB de disco al día en un servidor simulado con 200 procesos y 5 nuevos por segundo. Tiene tope de tamaño y borra lo más antiguo.
+- A 1.700 procesos nuevos por segundo durante 20 minutos: 33 MB de RAM estables, 2,5 % de un núcleo y ninguna ejecución perdida.
 - Con ese día entero grabado, `why` tarda 1–2 s, `incidents` 4 s, y usan hasta 530 MB de RAM mientras calculan.
 
 ## Límites
