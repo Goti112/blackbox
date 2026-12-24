@@ -1,49 +1,87 @@
 //! Tapa secretos antes de grabarlos: lo que no se guarda no se puede filtrar.
 //! Es una red de seguridad por nombres conocidos, no una garantía.
 
-const WORDS: [&str; 17] = ["requirepass", "masterauth", "psk", "_pass", "_pwd", "_key", "passw", "passphrase", "secret", "token", "apikey", "api_key", "api-key", "credential", "private_key", "private-key", "authorization"];
+const WORDS: [&str; 19] = ["requirepass", "masterauth", "psk", "_pass", "_pwd", "_key", "passw", "passin", "passout", "passphrase", "secret", "token", "apikey", "api_key", "api-key", "credential", "private_key", "private-key", "authorization"];
+
+/// `pass`, `DBPASS`, `pwd`…: solo si el nombre acaba ahí (`passenger` no lo es).
+fn ends_in_pass(k: &str) -> bool {
+    let k = k.trim_end_matches(['"', '\'']);
+    (k.ends_with("pass") || k.ends_with("pwd")) && !k.ends_with("bypass") && !k.ends_with("compass")
+}
 
 fn sensitive(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
-    WORDS.iter().any(|w| l.contains(w)) || matches!(l.trim_start_matches('-'), "pwd" | "pass")
+    WORDS.iter().any(|w| l.contains(w)) || ends_in_pass(&l)
 }
 
-/// `esquema://usuario:clave@` → `esquema://usuario:***@`
-fn url_creds(s: &str) -> String {
+/// `servidor:puerto`, quizá varios separados por comas.
+fn only_ports(auth: &str) -> bool {
+    auth.starts_with('[') || auth.split(',').all(|p| p.split_once(':').is_none_or(|(_, n)| n.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// Usuario que en realidad es una credencial: `https://TOKEN@servidor`.
+fn token_user(scheme: &str, user: &str) -> bool {
+    scheme.ends_with("http") || scheme.ends_with("https") || user.len() >= 20 || ["ghp_", "gho_", "ghs_", "github_pat_", "glpat-"].iter().any(|p| user.starts_with(p))
+}
+
+/// `esquema://usuario:clave@` → `esquema://usuario:***@`. Con `cut`, el texto llegó
+/// cortado y a la última dirección puede faltarle la `@` que delata la clave.
+fn url_creds(s: &str, cut: bool) -> String {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find("://") {
         let (head, tail) = rest.split_at(i + 3);
         out += head;
-        let end = tail.find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'').unwrap_or(tail.len());
-        let auth = &tail[..end];
-        match auth.rfind('@').and_then(|at| Some((auth[..at].find(':')?, at))) {
-            Some((colon, at)) => {
-                out += &auth[..colon];
-                out += ":***";
-                out += &auth[at..];
+        let scheme = head[..i].to_ascii_lowercase();
+        let word = &tail[..tail.find(|c: char| c.is_whitespace() || c == '"' || c == '\'').unwrap_or(tail.len())];
+        let end = word.find(['/', '?', '#']).unwrap_or(word.len());
+        let auth = &word[..end];
+        let mut next = end;
+        if let Some(at) = auth.rfind('@') {
+            let user = &auth[..at];
+            match user.find(':') {
+                Some(c) => { out += &user[..c]; out += ":***"; }
+                None if token_user(&scheme, user) => out += "***",
+                None => out += user,
             }
-            None => out += auth,
+            out += &auth[at..];
+        } else if let Some(c) = auth.find(':').filter(|_| !only_ports(auth) || (cut && word.len() == tail.len() && end == word.len())) {
+            // Clave con una barra sin codificar, o dirección cortada antes de la `@`.
+            out += &auth[..c];
+            out += ":***";
+            next = word.rfind('@').unwrap_or(end);
+        } else if cut && end == tail.len() && token_user(&scheme, auth) {
+            out += "***";
+        } else {
+            out += auth;
         }
-        rest = &tail[end..];
+        rest = &tail[next..];
     }
     out + rest
 }
 
-pub fn args(a: &[String]) -> String {
+pub fn args(a: &[String]) -> String { args_of(a, false) }
+
+/// Igual, para una línea de órdenes que el kernel entregó cortada.
+pub fn args_cut(a: &[String]) -> String { args_of(a, true) }
+
+fn args_of(a: &[String], cut: bool) -> String {
     let mut out: Vec<String> = Vec::with_capacity(a.len());
     let mut hide = false;
     for (i, x) in a.iter().enumerate() {
+        let cut = cut && i + 1 == a.len();
         if hide {
             out.push("***".into());
             hide = false;
         } else if let Some((k, _)) = x.split_once('=').filter(|(k, _)| i > 0 && !k.contains(char::is_whitespace) && sensitive(k)) {
             out.push(format!("{k}=***"));
         } else if x.contains(char::is_whitespace) {
-            out.push(line(x)); // sh -c "…"
+            out.push(line_of(x, cut)); // sh -c "…"
+        } else if x.starts_with("pass:") {
+            out.push("pass:***".into()); // openssl
         } else {
             hide = i > 0 && x.starts_with('-') && sensitive(x);
-            out.push(url_creds(x));
+            out.push(url_creds(x, cut));
         }
     }
     short_flags(&mut out);
@@ -122,19 +160,21 @@ pub fn text(s: &str) -> Vec<String> {
 }
 
 /// Una línea de log, de configuración o de shell.
-pub fn line(s: &str) -> String {
+pub fn line(s: &str) -> String { line_of(s, false) }
+
+fn line_of(s: &str, cut_short: bool) -> String {
     let mut words: Vec<String> = s.split(' ').map(String::from).collect();
     short_flags(&mut words);
-    let s = url_creds(&words.join(" "));
+    let s = url_creds(&words.join(" "), cut_short);
     let l = s.to_ascii_lowercase();
-    if l.len() != s.len() {
-        return s;
-    }
     let mut cut: Option<usize> = None;
-    for w in WORDS {
+    for w in WORDS.into_iter().chain(["pass", "pwd"]) {
         for (i, _) in l.match_indices(w) {
             // Tras la palabra (y lo que quede del nombre) debe venir un separador.
             let after = i + l[i..].find(|c: char| !(c.is_alphanumeric() || "_-.\"'".contains(c))).unwrap_or(l.len() - i);
+            if matches!(w, "pass" | "pwd") && !ends_in_pass(&l[..after]) {
+                continue;
+            }
             let rest = l[after..].trim_start();
             let flag = l[..i].rfind(char::is_whitespace).map_or(l.as_str(), |p| &l[p + 1..]).starts_with('-');
             if rest.starts_with('=') || rest.starts_with(':') || (flag && !rest.is_empty()) {
@@ -176,6 +216,19 @@ mod tests {
         assert_eq!(text("a: 1\npassword:\n  x1\nb: 2"), ["a: 1", "password:", "  ***", "b: 2"]);
         assert_eq!(text("requirepass x1\nport 6379"), ["requirepass ***", "port 6379"]);
         assert_eq!(text("k\n-----BEGIN RSA PRIVATE KEY-----\nx1\n-----END RSA PRIVATE KEY-----\nz"), ["k", "***", "***", "***", "z"]);
+        for x in ["error pass=x1", "error DBPASS=x1", "SMTPPASS: x1", "pwd = x1", "\"pass\": \"x1\"", "app --pass x1", "git clone https://x1@github.com/o/r", "postgres://u:x1/x1@h/db"] {
+            assert!(!line(x).contains("x1"), "{x} → {}", line(x));
+        }
+        for x in ["bypass=on", "passenger: 3", "http://h:80/a", "mongodb://a:1,b:2/db", "ssh://git@h/r", "http://[::1]:80/", "first pass ok"] {
+            assert_eq!(line(x), x);
+        }
+        // Cortadas a 255 bytes: ya no se ve la `@`.
+        let c = |s: &str| args_cut(&s.split('|').map(String::from).collect::<Vec<_>>());
+        assert_eq!(c("app|--db|postgres://u:x1"), "app --db postgres://u:***");
+        assert_eq!(c("app|postgres://u:12"), "app postgres://u:***");
+        assert_eq!(c("git|clone|https://x1"), "git clone https://***");
+        assert_eq!(c("sh|-c|app postgres://u:x1"), "sh -c app postgres://u:***");
+        assert_eq!(a("openssl|rsa|-passin|pass:x1"), "openssl rsa -passin ***");
         let f = |n: &str| private_file(std::path::Path::new(n));
         assert!(f("/srv/.env") && f("/etc/ssl/a.key") && f("/etc/shadow-") && !f("/etc/passwd") && !f("/etc/nginx/nginx.conf"));
     }

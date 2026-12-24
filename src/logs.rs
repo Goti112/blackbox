@@ -59,6 +59,10 @@ fn unit_state(id: &str) -> Option<&'static str> {
     })
 }
 
+fn system_unit(unit: &str) -> bool {
+    !unit.contains('/') && ["/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"].iter().any(|d| std::path::Path::new(d).join(unit).exists())
+}
+
 pub fn parse_journal(line: &str) -> Vec<Event> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return vec![] };
     let s = |k: &str| match &v[k] {
@@ -72,8 +76,16 @@ pub fn parse_journal(line: &str) -> Vec<Event> {
     }
     let t = s("__REALTIME_TIMESTAMP").parse::<i64>().map_or_else(|_| now_ms(), |u| u / 1000);
     let (msg, prio) = (s("MESSAGE"), s("PRIORITY").parse().unwrap_or(6u8));
-    if s("_PID") == "1" || !s("USER_UNIT").is_empty() {
-        let unit = if s("UNIT").is_empty() { s("USER_UNIT") } else { s("UNIT") };
+    // Los campos con «_» los pone journald; los demás los escribe quien manda el
+    // mensaje, y cualquiera puede poner UNIT, USER_UNIT o MESSAGE_ID.
+    let pid1 = s("_PID") == "1";
+    let user_manager = s("_EXE").ends_with("/systemd/systemd") && s("_SYSTEMD_UNIT").starts_with("user@");
+    if pid1 || user_manager {
+        let unit = if pid1 { s("UNIT") } else { s("USER_UNIT") };
+        // Un usuario puede llamar «nginx.service» a un servicio suyo.
+        if !pid1 && system_unit(&unit) {
+            return vec![];
+        }
         if let (Some(st), false) = (unit_state(&s("MESSAGE_ID")), unit.is_empty()) {
             let result = [s("UNIT_RESULT"), s("JOB_RESULT")].into_iter().find(|r| !r.is_empty()).unwrap_or_default();
             let status = if s("EXIT_STATUS").is_empty() { String::new() } else { format!("{} {}", s("EXIT_CODE"), s("EXIT_STATUS")) };
@@ -84,7 +96,13 @@ pub fn parse_journal(line: &str) -> Vec<Event> {
     if prio > 4 && !relevant(&msg) {
         return vec![];
     }
-    let src = [s("UNIT"), s("_SYSTEMD_UNIT"), s("SYSLOG_IDENTIFIER"), s("_COMM")].into_iter().find(|x| !x.is_empty()).unwrap_or_default();
+    let trusted = [if pid1 { s("UNIT") } else { String::new() }, s("_SYSTEMD_UNIT")].into_iter().find(|x| !x.is_empty());
+    let src = trusted.unwrap_or_else(|| {
+        let x = [s("SYSLOG_IDENTIFIER"), s("_COMM")].into_iter().find(|x| !x.is_empty()).unwrap_or_default();
+        // Que nadie firme como el kernel, un servicio, un contenedor o un archivo de log.
+        let posing = matches!(x.as_str(), "kernel" | "systemd") || x.contains(['/', ':']) || x.ends_with(".service");
+        if posing { format!("journal:{x}") } else { x }
+    });
     vec![log(t, s("_PID").parse().unwrap_or(0), &src, prio, &msg)]
 }
 
@@ -234,6 +252,14 @@ mod tests {
         // Un usuario no puede hacerse pasar por systemd copiando el MESSAGE_ID.
         let fake = l.replace("\"_PID\":\"1\"", "\"_PID\":\"99\"");
         assert!(parse_journal(&fake).iter().all(|e| !matches!(e.k, Kind::Unit { .. })));
+        // Tampoco añadiendo USER_UNIT, ni firmando como el kernel.
+        let fake = fake.replacen('{', "{\"USER_UNIT\":\"x\",\"_SYSTEMD_UNIT\":\"user@1000.service\",\"_EXE\":\"/tmp/x\",", 1);
+        assert!(parse_journal(&fake).iter().all(|e| !matches!(e.k, Kind::Unit { .. })));
+        let src = |l: &str| match &parse_journal(l)[0].k { Kind::Log { src, .. } => src.clone(), k => panic!("{k:?}") };
+        assert_eq!(src(r#"{"MESSAGE":"Out of memory: Killed process 5","UNIT":"kernel","_SYSTEMD_UNIT":"session-3.scope","_PID":"99"}"#), "session-3.scope");
+        assert_eq!(src(r#"{"MESSAGE":"error","SYSLOG_IDENTIFIER":"kernel","_PID":"99"}"#), "journal:kernel");
+        let own = r#"{"_PID":"99","USER_UNIT":"mia.service","_EXE":"/usr/lib/systemd/systemd","_SYSTEMD_UNIT":"user@1000.service","MESSAGE_ID":"d9b373ed55a64feb8242e02dbe79a49c","MESSAGE":"x"}"#;
+        assert!(matches!(&parse_journal(own)[0].k, Kind::Unit { unit, .. } if unit == "mia.service"));
         let b = r#"{"MESSAGE":[101,114,114,111,114,255],"PRIORITY":"6","_COMM":"app","_PID":"5"}"#;
         assert!(matches!(&parse_journal(b)[0].k, Kind::Log { src, msg, .. } if src == "app" && msg.starts_with("error")));
         assert!(parse_journal(r#"{"MESSAGE":"todo bien","PRIORITY":"6"}"#).is_empty());
