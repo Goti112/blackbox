@@ -1,7 +1,7 @@
 //! Carga de las sondas y lectura de lo que emiten.
 use aya::maps::{HashMap as BpfHash, MapData, PerCpuArray, RingBuf};
-use aya::programs::{RawTracePoint, TracePoint};
-use aya::{Ebpf, EbpfLoader, Pod};
+use aya::programs::{BtfTracePoint, TracePoint};
+use aya::{Btf, Ebpf, EbpfLoader, Pod};
 
 #[cfg(target_arch = "x86_64")]
 static OBJ: &[u8] = aya::include_bytes_aligned!("../bpf/blackbox.x86_64.o");
@@ -93,9 +93,10 @@ impl Probes {
             p.load().map_err(|e| format!("{prog}: {}", chain(&e)))?;
             p.attach(cat, name).map_err(|e| format!("{prog}: {}", chain(&e)))?;
         }
-        let p: &mut RawTracePoint = bpf.program_mut("bb_sysexit").ok_or("sonda ausente")?.try_into().map_err(|e| chain(&e))?;
-        p.load().map_err(|e| format!("bb_sysexit: {}", chain(&e)))?;
-        p.attach("sys_exit").map_err(|e| format!("bb_sysexit: {}", chain(&e)))?;
+        let btf = Btf::from_sys_fs().map_err(|e| chain(&e))?;
+        let p: &mut BtfTracePoint = bpf.program_mut("bb_sysexit").ok_or("sonda ausente")?.try_into().map_err(|e| chain(&e))?;
+        p.load("sys_exit", &btf).map_err(|e| format!("bb_sysexit: {}", chain(&e)))?;
+        p.attach().map_err(|e| format!("bb_sysexit: {}", chain(&e)))?;
         let mut take = |n: &str| bpf.take_map(n).ok_or(format!("falta el mapa {n}"));
         Ok(Probes {
             ring: take("EVENTS")?.try_into().map_err(|e| chain(&e))?,

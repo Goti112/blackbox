@@ -6,6 +6,7 @@ mod fswatch;
 mod install;
 mod logs;
 mod model;
+mod procconn;
 mod procfs;
 mod recorder;
 mod redact;
