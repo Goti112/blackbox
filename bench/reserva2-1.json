@@ -1,0 +1,857 @@
+{
+ "seed": 77,
+ "set": "reserva2",
+ "ebpf": true,
+ "total": 60,
+ "good": 60,
+ "sure_wrong": 0,
+ "invented": 0,
+ "controls": 5,
+ "rows": [
+  {
+   "target": "reporthub546",
+   "t": 1798071367.2370074,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "stocksync119",
+   "i": 4,
+   "scenario": "hup_kills",
+   "seed": 0.5297227431565056,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "notifyproxy646",
+   "t": 1798071367.9745495,
+   "causes": [
+    "file_missing"
+   ],
+   "culprit": "routes.json",
+   "i": 1,
+   "scenario": "config_dir_renamed",
+   "seed": 0.9197293486599177,
+   "ok": true,
+   "got": "file_missing",
+   "confidence": "high"
+  },
+  {
+   "target": "geosvc184",
+   "t": 1798071368.3151507,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "settings.toml",
+   "i": 3,
+   "scenario": "cwd_config_relative",
+   "seed": 0.35141345811525593,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "chatworker275",
+   "t": 1798071368.3500206,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 2,
+   "scenario": "silent_after_neighbour_dies",
+   "seed": 0.9751837784162166,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "stockhub736",
+   "t": 1798071368.381625,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 0,
+   "scenario": "silent_after_neighbour_dies",
+   "seed": 0.6270691214266552,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "catalogsync540",
+   "t": 1798071368.3961039,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 5,
+   "scenario": "silent_after_neighbour_dies",
+   "seed": 0.8281874421470283,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "catalogdaemon556",
+   "t": 1798071371.606427,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "catalogdaemon556",
+   "i": 7,
+   "scenario": "self_inflicted_disk",
+   "seed": 0.4040720071722431,
+   "ok": true,
+   "got": "disk_full",
+   "confidence": "high"
+  },
+  {
+   "target": "feedproxy146",
+   "t": 1798071371.9471347,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "audithub684.py",
+   "i": 6,
+   "scenario": "killed_by_python_watchdog",
+   "seed": 0.7717714233250873,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "quoteproxy680",
+   "t": 1798071372.0202808,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "quoteproxy680",
+   "i": 10,
+   "scenario": "self_inflicted_disk",
+   "seed": 0.24780526175468554,
+   "ok": true,
+   "got": "disk_full",
+   "confidence": "high"
+  },
+  {
+   "target": "cataloggate535",
+   "t": 1798071372.5477147,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "vouchergate618",
+   "i": 9,
+   "scenario": "hup_kills",
+   "seed": 0.6055920685154828,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "sessionsync973",
+   "t": 1798071373.4327354,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 8,
+   "scenario": "silent_after_neighbour_dies",
+   "seed": 0.5825169454952097,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "quotesync614",
+   "t": 1798071375.843984,
+   "causes": [
+    "bad_config",
+    "none"
+   ],
+   "culprit": "env.sh",
+   "i": 12,
+   "scenario": "bash_daemon_missing_env",
+   "seed": 0.40264393939189225,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "orderssvc416",
+   "t": 1798071376.4525726,
+   "causes": [
+    "bad_config",
+    "none"
+   ],
+   "culprit": "env.sh",
+   "i": 14,
+   "scenario": "bash_daemon_missing_env",
+   "seed": 0.8038563384438155,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "searchproxy308",
+   "t": 1798071376.477974,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "sessionworker128",
+   "i": 13,
+   "scenario": "fallocate_fills",
+   "seed": 0.1383429226913362,
+   "ok": true,
+   "got": "disk_full",
+   "confidence": "high"
+  },
+  {
+   "target": "voucherdaemon465",
+   "t": 1798071377.0631583,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "voucherdaemon465",
+   "i": 16,
+   "scenario": "self_inflicted_disk",
+   "seed": 0.9848309757940246,
+   "ok": true,
+   "got": "disk_full",
+   "confidence": "high"
+  },
+  {
+   "target": "chatdaemon528",
+   "t": 1798071379.9267032,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "catalogapi507.*oom",
+   "i": 15,
+   "scenario": "dependency_oom",
+   "seed": 0.01279246767790776,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "ledgercore449",
+   "t": 1798071380.1162863,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "ledgercore449",
+   "i": 19,
+   "scenario": "self_inflicted_disk",
+   "seed": 0.7458367895934856,
+   "ok": true,
+   "got": "disk_full",
+   "confidence": "high"
+  },
+  {
+   "target": "tokenhub410",
+   "t": 1798071380.3324564,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "notifycore101",
+   "i": 17,
+   "scenario": "fallocate_fills",
+   "seed": 0.05223253738740319,
+   "ok": true,
+   "got": "disk_full",
+   "confidence": "high"
+  },
+  {
+   "target": "stockrelay474",
+   "t": 1798071381.1628761,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "voucherdaemon294",
+   "i": 20,
+   "scenario": "hup_kills",
+   "seed": 0.7601573838986492,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "ordersproxy858",
+   "t": 1798071384.6071482,
+   "causes": [
+    "port_conflict"
+   ],
+   "culprit": "ordersproxy858",
+   "i": 23,
+   "scenario": "port_same_program_twice",
+   "seed": 0.5040144913279891,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "tokensync373",
+   "t": 1798071384.7762213,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "mailgate564",
+   "i": 22,
+   "scenario": "hup_kills",
+   "seed": 0.25603942562361925,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "catalogworker369",
+   "t": 1798071384.865981,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "settings.toml",
+   "i": 21,
+   "scenario": "cwd_config_relative",
+   "seed": 0.43280581472737856,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "mediadaemon440",
+   "t": 1798071385.5038757,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "settings.toml",
+   "i": 24,
+   "scenario": "cwd_config_relative",
+   "seed": 0.5628195381780977,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "mediasvc718",
+   "t": 1798071386.0195372,
+   "causes": [
+    "app_error"
+   ],
+   "culprit": null,
+   "i": 11,
+   "scenario": "slow_death_after_refused",
+   "seed": 0.5726633628628319,
+   "ok": true,
+   "got": "app_error",
+   "confidence": "low"
+  },
+  {
+   "target": "audithub800",
+   "t": 1798071389.4683552,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "sessionsync430.py",
+   "i": 25,
+   "scenario": "killed_by_python_watchdog",
+   "seed": 0.488874584853322,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "sessiondaemon946",
+   "t": 1798071389.6512837,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "sessiondaemon946",
+   "i": 29,
+   "scenario": "self_inflicted_disk",
+   "seed": 0.14740978403564586,
+   "ok": true,
+   "got": "disk_full",
+   "confidence": "high"
+  },
+  {
+   "target": "mediasvc709",
+   "t": 1798071389.7267728,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "limits.conf",
+   "i": 26,
+   "scenario": "two_changes_one_guilty",
+   "seed": 0.6506518756711255,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "assetgate570",
+   "t": 1798071389.9841468,
+   "causes": [
+    "none"
+   ],
+   "culprit": null,
+   "i": 27,
+   "scenario": "silent_after_neighbour_dies",
+   "seed": 0.8225964582857141,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "notifyrelay436",
+   "t": 1798071390.4630303,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "limits.conf",
+   "i": 28,
+   "scenario": "two_changes_one_guilty",
+   "seed": 0.6545186198889579,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "billinggate444",
+   "t": 1798071393.875743,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "assetgate951",
+   "i": 33,
+   "scenario": "fallocate_fills",
+   "seed": 0.35294948461400855,
+   "ok": true,
+   "got": "disk_full",
+   "confidence": "high"
+  },
+  {
+   "target": "billinggate694",
+   "t": 1798071394.0739424,
+   "causes": [
+    "app_error"
+   ],
+   "culprit": null,
+   "i": 18,
+   "scenario": "slow_death_after_refused",
+   "seed": 0.6324709880311581,
+   "ok": true,
+   "got": "app_error",
+   "confidence": "low"
+  },
+  {
+   "target": "sessionapi849",
+   "t": 1798071394.302326,
+   "causes": [
+    "file_missing"
+   ],
+   "culprit": "routes.json",
+   "i": 30,
+   "scenario": "config_dir_renamed",
+   "seed": 0.5311752639101815,
+   "ok": true,
+   "got": "file_missing",
+   "confidence": "high"
+  },
+  {
+   "target": "pricingapi120",
+   "t": 1798071395.292441,
+   "causes": [
+    "bad_config",
+    "none"
+   ],
+   "culprit": "env.sh",
+   "i": 34,
+   "scenario": "bash_daemon_missing_env",
+   "seed": 0.8152980785873547,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "reportcore227",
+   "t": 1798071398.1570275,
+   "causes": [
+    "port_conflict"
+   ],
+   "culprit": "reportcore227",
+   "i": 36,
+   "scenario": "port_same_program_twice",
+   "seed": 0.0007109050616490586,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "reportsvc739",
+   "t": 1798071398.8792477,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "settings.toml",
+   "i": 37,
+   "scenario": "cwd_config_relative",
+   "seed": 0.7941152563797181,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "stockgate112",
+   "t": 1798071401.2667632,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "feedsvc251.*oom",
+   "i": 35,
+   "scenario": "dependency_oom",
+   "seed": 0.41547824871229655,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "quotehub325",
+   "t": 1798071402.0396044,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "feedrelay950",
+   "i": 39,
+   "scenario": "fallocate_fills",
+   "seed": 0.8286850583253282,
+   "ok": true,
+   "got": "disk_full",
+   "confidence": "high"
+  },
+  {
+   "target": "notifyproxy352",
+   "t": 1798071402.7226396,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "orderssvc454.*oom",
+   "i": 38,
+   "scenario": "dependency_oom",
+   "seed": 0.1464350503729921,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "mailrelay910",
+   "t": 1798071403.5158095,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "tokensvc396",
+   "i": 40,
+   "scenario": "hup_kills",
+   "seed": 0.904862545629793,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "vouchersvc948",
+   "t": 1798071406.1013176,
+   "causes": [
+    "bad_config",
+    "none"
+   ],
+   "culprit": "env.sh",
+   "i": 41,
+   "scenario": "bash_daemon_missing_env",
+   "seed": 0.7009997293964619,
+   "ok": true,
+   "got": "none",
+   "confidence": null
+  },
+  {
+   "target": "assetsvc908",
+   "t": 1798071406.5433874,
+   "causes": [
+    "port_conflict"
+   ],
+   "culprit": "assetsvc908",
+   "i": 43,
+   "scenario": "port_same_program_twice",
+   "seed": 0.666557177337563,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "chatcore553",
+   "t": 1798071407.2967243,
+   "causes": [
+    "app_error"
+   ],
+   "culprit": null,
+   "i": 31,
+   "scenario": "slow_death_after_refused",
+   "seed": 0.017169757511510175,
+   "ok": true,
+   "got": "app_error",
+   "confidence": "low"
+  },
+  {
+   "target": "geodaemon111",
+   "t": 1798071407.3524382,
+   "causes": [
+    "app_error"
+   ],
+   "culprit": null,
+   "i": 32,
+   "scenario": "slow_death_after_refused",
+   "seed": 0.4855210849289576,
+   "ok": true,
+   "got": "app_error",
+   "confidence": "low"
+  },
+  {
+   "target": "sessionhub992",
+   "t": 1798071407.3666508,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "limits.conf",
+   "i": 42,
+   "scenario": "two_changes_one_guilty",
+   "seed": 0.23990587955837417,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "ordersworker995",
+   "t": 1798071408.4567335,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "tokensvc593.py",
+   "i": 44,
+   "scenario": "killed_by_python_watchdog",
+   "seed": 0.466264882038948,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "ledgerapi670",
+   "t": 1798071409.8900049,
+   "causes": [
+    "disk_full"
+   ],
+   "culprit": "ledgersvc205",
+   "i": 45,
+   "scenario": "fallocate_fills",
+   "seed": 0.8640565826763108,
+   "ok": true,
+   "got": "disk_full",
+   "confidence": "high"
+  },
+  {
+   "target": "tokendaemon920",
+   "t": 1798071411.6396496,
+   "causes": [
+    "file_missing"
+   ],
+   "culprit": "routes.json",
+   "i": 48,
+   "scenario": "config_dir_renamed",
+   "seed": 0.8552138666482625,
+   "ok": true,
+   "got": "file_missing",
+   "confidence": "high"
+  },
+  {
+   "target": "chatapi201",
+   "t": 1798071412.2059765,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "settings.toml",
+   "i": 49,
+   "scenario": "cwd_config_relative",
+   "seed": 0.23937766448801578,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "stockapi335",
+   "t": 1798071412.2651231,
+   "causes": [
+    "port_conflict"
+   ],
+   "culprit": "stockapi335",
+   "i": 50,
+   "scenario": "port_same_program_twice",
+   "seed": 0.20993251183575656,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "searchapi567",
+   "t": 1798071414.3592186,
+   "causes": [
+    "port_conflict"
+   ],
+   "culprit": "searchapi567",
+   "i": 51,
+   "scenario": "port_same_program_twice",
+   "seed": 0.8376210561838677,
+   "ok": true,
+   "got": "port_conflict",
+   "confidence": "high"
+  },
+  {
+   "target": "ordersproxy815",
+   "t": 1798071414.7290237,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "searchproxy314.*oom",
+   "i": 47,
+   "scenario": "dependency_oom",
+   "seed": 0.10311175796209326,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "billingapi670",
+   "t": 1798071416.8560028,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "assetproxy125.py",
+   "i": 53,
+   "scenario": "killed_by_python_watchdog",
+   "seed": 0.14915725607495367,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "feeddaemon966",
+   "t": 1798071417.3925722,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "limits.conf",
+   "i": 54,
+   "scenario": "two_changes_one_guilty",
+   "seed": 0.05052085934768835,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "feedworker722",
+   "t": 1798071419.0722098,
+   "causes": [
+    "dependency_down"
+   ],
+   "culprit": "catalogsvc756.*oom",
+   "i": 52,
+   "scenario": "dependency_oom",
+   "seed": 0.16152390960044216,
+   "ok": true,
+   "got": "dependency_down",
+   "confidence": "high"
+  },
+  {
+   "target": "notifyworker373",
+   "t": 1798071419.105182,
+   "causes": [
+    "file_missing"
+   ],
+   "culprit": "routes.json",
+   "i": 55,
+   "scenario": "config_dir_renamed",
+   "seed": 0.8672509359817768,
+   "ok": true,
+   "got": "file_missing",
+   "confidence": "high"
+  },
+  {
+   "target": "pricingworker905",
+   "t": 1798071419.5612261,
+   "causes": [
+    "bad_config",
+    "none"
+   ],
+   "culprit": "env.sh",
+   "i": 56,
+   "scenario": "bash_daemon_missing_env",
+   "seed": 0.6704184524827572,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "medium"
+  },
+  {
+   "target": "billingcore886",
+   "t": 1798071422.1045907,
+   "causes": [
+    "bad_config"
+   ],
+   "culprit": "limits.conf",
+   "i": 57,
+   "scenario": "two_changes_one_guilty",
+   "seed": 0.769618908905719,
+   "ok": true,
+   "got": "bad_config",
+   "confidence": "high"
+  },
+  {
+   "target": "mailproxy363",
+   "t": 1798071422.2731993,
+   "causes": [
+    "killed"
+   ],
+   "culprit": "cataloghub497.py",
+   "i": 58,
+   "scenario": "killed_by_python_watchdog",
+   "seed": 0.9669278560693921,
+   "ok": true,
+   "got": "killed",
+   "confidence": "high"
+  },
+  {
+   "target": "geoworker833",
+   "t": 1798071424.0856857,
+   "causes": [
+    "file_missing"
+   ],
+   "culprit": "routes.json",
+   "i": 59,
+   "scenario": "config_dir_renamed",
+   "seed": 0.5765575521592167,
+   "ok": true,
+   "got": "file_missing",
+   "confidence": "high"
+  },
+  {
+   "target": "chatsvc309",
+   "t": 1798071424.116365,
+   "causes": [
+    "app_error"
+   ],
+   "culprit": null,
+   "i": 46,
+   "scenario": "slow_death_after_refused",
+   "seed": 0.9744594058089044,
+   "ok": true,
+   "got": "app_error",
+   "confidence": "low"
+  }
+ ]
+}
