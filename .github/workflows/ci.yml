@@ -47,6 +47,30 @@ jobs:
           name: banco-${{ matrix.set }}
           path: banco.tgz
           retention-days: 7
+  # Aquí graba el servicio instalado, como en un servidor.
+  contenedores:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        motor: [docker, podman]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked
+      - run: sudo apt-get update -q && sudo apt-get install -qy busybox-static
+      - run: sudo target/release/blackbox install && sleep 10 && sudo journalctl -u blackbox --no-pager | tail
+      - run: bench/docker.sh
+        env:
+          C: sudo ${{ matrix.motor }}
+      - if: failure()
+        run: sudo tar czf contenedores.tgz -C /var/lib blackbox && sudo chown "$USER" contenedores.tgz
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: contenedores-${{ matrix.motor }}
+          path: contenedores.tgz
+          retention-days: 7
   binarios:
     runs-on: ubuntu-24.04
     strategy:
