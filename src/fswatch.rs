@@ -189,7 +189,8 @@ impl Watcher {
     /// Un directorio puede sustituirse desde un padre que no se vigila (un despliegue
     /// que recrea /opt/app): se comprueba de vez en cuando que siguen siendo los mismos.
     pub fn recheck(&mut self) -> Vec<Change> {
-        let mut dirs: HashSet<PathBuf> = self.watched.keys().cloned().collect();
+        // Los de --watch siempre: pueden faltar un rato y volver.
+        let mut dirs: HashSet<PathBuf> = self.watched.keys().chain(&self.full).cloned().collect();
         if self.watched.len() < self.max {
             dirs.extend(self.files.keys().filter_map(|p| p.parent().map(Path::to_path_buf)));
         }
@@ -465,6 +466,25 @@ mod tests {
         assert_eq!(diff("", "password=1"), "+password= ***");
         assert_eq!(diff("a\nb\nc\nd", "b\nc\nz\nd"), "-a\n+z");
         assert!(diff("", &"x\n".repeat(500)).lines().count() == 41);
+    }
+
+    /// Un despliegue lento: el directorio falta durante varias comprobaciones.
+    #[test]
+    fn raiz_que_falta_un_rato() {
+        let d = std::env::temp_dir().join(format!("bbx-raiz-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("a.conf"), "v1").unwrap();
+        let mut w = Watcher::new(std::slice::from_ref(&d));
+        w.fd = None;
+        fs::remove_dir_all(&d).unwrap();
+        assert_eq!(w.recheck()[0].op, FileOp::Delete);
+        assert!(w.recheck().is_empty());
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("a.conf"), "v2").unwrap();
+        assert_eq!(w.recheck()[0].op, FileOp::Create);
+        fs::write(d.join("a.conf"), "v3, ya vigilado").unwrap();
+        assert_eq!(w.rescan()[0].op, FileOp::Write);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     fn escenario(poll: bool) {

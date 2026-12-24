@@ -31,7 +31,10 @@ cp /bin/true "$D/mysql"; cp /bin/true "$D/curl"
 "$D/curl" -u root:CANARIO19; /bin/true -H "Authorization: Bearer CANARIO20"
 MYSQL_PWD=CANARIO21 /bin/true; bash -c 'PGPASSWORD=CANARIO22 /bin/true; /bin/true x'
 /bin/true pass=CANARIO27; /bin/true clone https://CANARIO28@github.com/o/r
+"$D/curl" -d '{"password":"CANARIO30"}' -H X-Api-Key:CANARIO31 'https://h/?user=1&token=CANARIO32'
+/bin/true postgres://u:12/CANARIO33@db/x
 # La sonda corta la orden a 255 bytes: justo dentro de la clave.
+/bin/true "$(printf 'x%.0s' {1..205})" --db postgres://u:12/CANARIO34CANARIO34CANARIO34@db/x
 /bin/true "$(printf 'x%.0s' {1..212})" --db postgres://u:CANARIO29CANARIO29CANARIO29@db/x
 sleep 4; kill $R; wait $R
 O=$("$B" --dir "$D/r" events --all --since -5m --json)

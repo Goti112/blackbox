@@ -59,8 +59,19 @@ fn unit_state(id: &str) -> Option<&'static str> {
     })
 }
 
-fn system_unit(unit: &str) -> bool {
-    !unit.contains('/') && ["/etc/systemd/system", "/run/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system"].iter().any(|d| std::path::Path::new(d).join(unit).exists())
+const UNIT_DIRS: [&str; 11] = [
+    "/etc/systemd/system", "/run/systemd/system", "/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
+    "/etc/systemd/system.control", "/run/systemd/system.control", "/run/systemd/transient",
+    "/run/systemd/generator", "/run/systemd/generator.early", "/run/systemd/generator.late",
+];
+
+/// ¿Existe en el sistema? De `postgresql@16-main.service` solo está `postgresql@.service`.
+fn system_unit(dirs: &[&str], unit: &str) -> bool {
+    let template = unit.split_once('@').and_then(|(n, i)| Some(format!("{n}@.{}", i.rsplit_once('.')?.1)));
+    !unit.contains('/') && dirs.iter().any(|d| {
+        let d = std::path::Path::new(d);
+        d.join(unit).exists() || template.as_ref().is_some_and(|t| d.join(t).exists())
+    })
 }
 
 pub fn parse_journal(line: &str) -> Vec<Event> {
@@ -83,7 +94,7 @@ pub fn parse_journal(line: &str) -> Vec<Event> {
     if pid1 || user_manager {
         let unit = if pid1 { s("UNIT") } else { s("USER_UNIT") };
         // Un usuario puede llamar «nginx.service» a un servicio suyo.
-        if !pid1 && system_unit(&unit) {
+        if !pid1 && system_unit(&UNIT_DIRS, &unit) {
             return vec![];
         }
         if let (Some(st), false) = (unit_state(&s("MESSAGE_ID")), unit.is_empty()) {
@@ -243,6 +254,19 @@ pub fn files(patterns: Vec<String>, tx: SyncSender<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unidades_del_sistema() {
+        let d = std::env::temp_dir().join(format!("bbx-unidades-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["nginx.service", "postgresql@.service"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let is = |u: &str| system_unit(&[d.to_str().unwrap()], u);
+        assert!(is("nginx.service") && is("postgresql@16-main.service") && is("postgresql@16.2.service"));
+        assert!(!is("mio.service") && !is("mio@1.service") && !is("postgresql@1.timer") && !is("../nginx.service"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn journal_json() {
         let l = r#"{"_PID":"1","UNIT":"nginx.service","MESSAGE_ID":"98e322203f7a4ed290d09fe03c09fe15","EXIT_CODE":"exited","EXIT_STATUS":"1","MESSAGE":"x","__REALTIME_TIMESTAMP":"1700000000123456","PRIORITY":"5"}"#;

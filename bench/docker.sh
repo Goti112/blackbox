@@ -33,5 +33,7 @@ echo "=== 6 orden inexistente"; $D --name roto mini /bin/noexiste 2>&1 | tail -1
 echo "=== 7 puerto"; for c in ajeno dueno; do # ajeno usa el mismo puerto, pero en su propia red: no estorba
   [ $c = dueno ] && net="--network host" || net=; $D $net --name $c mini sh -c 'while true; do nc -l -p 18080 </dev/null >/dev/null; done' >/dev/null; sleep 3; done
 $D --network host --name nuevo mini nc -l -p 18080 >/dev/null; sleep 5; espera nuevo port_conflict '^dueno$'
+echo "=== 8 exec fallido en un contenedor sano: no es una avería"; $D --name sano mini sleep 900 >/dev/null; sleep 3; $C exec sano /bin/noexiste 2>&1 | cut -c1-150; sleep 4
+if sudo blackbox --lang es incidents --since -1m | grep sano; then echo "  ✗ sano: avería inventada"; bad=$((bad+1)); else echo "  ✓ sano: ninguna avería"; fi
 echo "=== incidentes"; sudo blackbox --lang es incidents --since -5m
-echo "Averías falladas: $bad de 7"; [ $bad = 0 ]
+echo "Averías falladas: $bad de 8"; [ $bad = 0 ]

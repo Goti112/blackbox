@@ -111,6 +111,11 @@ pub fn program(p: &Proc) -> String {
     p.comm.clone()
 }
 
+/// El programa que prepara un contenedor, ya dentro de él: aún no es lo que se pidió.
+fn launcher(p: &Proc) -> bool {
+    p.unit.starts_with("docker:") && (p.cmd.starts_with("runc init") || p.cmd.contains("/exe init") || p.comm.starts_with("runc") || p.comm == "crun")
+}
+
 fn unit_stem(u: &str) -> &str { u.trim_end_matches(".service") }
 
 /// Cuánto se parece el proceso a lo que pide el usuario: 0 nada, 3 exacto.
@@ -739,7 +744,7 @@ impl<'a> Ctx<'a> {
         }
 
         // El propio lanzador del contenedor, que no encontró qué ejecutar dentro.
-        if l.p.unit.starts_with("docker:") && l.code != 0 && (l.p.cmd.starts_with("runc init") || l.p.cmd.contains("/exe init") || l.p.comm.starts_with("runc") || l.p.comm == "crun") {
+        if l.code != 0 && launcher(&l.p) {
             let name = label(&l.p);
             // Lo que ese lanzador no pudo abrir engaña. El código con que acaba la
             // orden que creó el contenedor, no.
@@ -1042,7 +1047,7 @@ impl<'a> Ctx<'a> {
     /// Muertes que importan, de todo o de lo que pida `target`. Las de una misma
     /// racha (un servicio que reintenta) cuentan una vez, por la primera.
     pub fn deaths(&self, target: Option<&str>, from: i64, to: i64) -> Vec<&Life> {
-        let mut v: Vec<&Life> = self.w.lives.iter().filter(|l| !l.replaced && l.end.is_some_and(|e| e >= from && e <= to) && l.p.comm != "blackbox").collect();
+        let mut v: Vec<&Life> = self.w.lives.iter().filter(|l| !l.replaced && l.end.is_some_and(|e| e >= from && e <= to) && l.p.comm != "blackbox" && !self.failed_exec(l)).collect();
         match target {
             Some(tg) => {
                 let top = v.iter().map(|l| matches(&l.p, tg)).max().unwrap_or(0);
@@ -1085,6 +1090,12 @@ impl<'a> Ctx<'a> {
             }
         }
         out
+    }
+
+    /// Un `docker exec` que no encontró su programa: el contenedor sigue como estaba.
+    fn failed_exec(&self, l: &Life) -> bool {
+        let end = l.end.unwrap_or(i64::MAX);
+        launcher(&l.p) && self.w.lives.iter().any(|x| x.p.unit == l.p.unit && x.p.start < l.p.start && x.end.is_none_or(|e| e > end) && !launcher(&x.p))
     }
 
     fn orderly(&self, l: &Life) -> bool { matches!(l.sig, 1 | 2 | 15) || l.code == 143 || l.code == 130 }
@@ -1427,6 +1438,19 @@ mod tests {
             v.extend([exit(1101, 11, 1, 0), exit(1150, 10, 127, 0)]);
             let b = run(v, "roto").best.unwrap();
             assert_eq!((b.cause, b.culprit.as_str()), ("file_missing", "roto"), "{cli}");
+        }
+    }
+
+    #[test]
+    fn un_exec_fallido_no_es_una_averia() {
+        for (cli, l) in [("docker", "runc init"), ("podman", "/usr/bin/crun exec")] {
+            let mut v = in_unit(vec![ex(1000, 10, 1, "/usr/bin/servidor")], "docker:web");
+            v.push(ex(60_000, 20, 1, &format!("{cli} exec web /bin/nope")));
+            v.extend(in_unit(vec![ex(60_100, 21, 1, l)], "docker:web"));
+            v.extend([exit(60_101, 21, 1, 0), exit(60_150, 20, 127, 0)]);
+            let d = Data { events: v, ..Default::default() };
+            assert!(Ctx::new(&d).incidents(0, 70_000).is_empty(), "{cli}");
+            assert!(Ctx::new(&d).why(Some("web"), None, 0, 70_000).best.is_none(), "{cli}");
         }
     }
 
