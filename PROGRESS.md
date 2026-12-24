@@ -1,8 +1,7 @@
 # Progreso
-TERMINADO: no
+TERMINADO: sí (primera versión).
 
-- [x] Primera versión completa y probada en Ubuntu (x86_64 y ARM64)
-- [x] Docker real en la VM (bench/docker.sh)
-- [ ] Prueba larga de resistencia (memoria, disco, descriptores, rotación)
-- [ ] Ejecutar en local los pasos de la CI
-- [ ] Subir a GitHub: depende de que el usuario cree el repositorio
+- [x] Ubuntu real en x86_64 y ARM64, Docker, resistencia y pasos de la CI en local
+- Pendiente, fuera del código: subirlo a GitHub cuando el usuario cree el repositorio
+
+Ideas para después: Podman y Kubernetes, varias máquinas, avisos.
