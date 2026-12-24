@@ -600,6 +600,9 @@ impl<'a> Ctx<'a> {
             match relay { Some(x) if *f0 > 1 => e = x, _ => break }
         }
         let Kind::Signal { sig, from, from_comm, .. } = &e.k else { return };
+        if launcher(&l.p) && *from == l.p.ppid {
+            return; // el arranque ya había fallado: su padre solo recoge los restos
+        }
         let sn = sig_name(*sig);
         let mut steps = vec![Step { t: e.t, text: tr!("{from_comm} (pid {from}) envía {sn} a {name}", "{from_comm} (pid {from}) sends {sn} to {name}") }];
         // Un TERM de systemd obedece a una orden: buscarla.
@@ -744,7 +747,7 @@ impl<'a> Ctx<'a> {
         }
 
         // El propio lanzador del contenedor, que no encontró qué ejecutar dentro.
-        if l.code != 0 && launcher(&l.p) {
+        if l.failed() && launcher(&l.p) {
             let name = label(&l.p);
             // Lo que ese lanzador no pudo abrir engaña. El código con que acaba la
             // orden que creó el contenedor, no.
@@ -1434,10 +1437,17 @@ mod tests {
     fn contenedor_sin_su_programa() {
         for (cli, launcher) in [("docker", "runc init"), ("podman", "/usr/bin/crun --systemd-cgroup create")] {
             let mut v = vec![ex(1000, 10, 1, &format!("{cli} run -d --name roto mini /bin/noexiste"))];
-            v.extend(in_unit(vec![ex(1100, 11, 1, launcher)], "docker:roto"));
-            v.extend([exit(1101, 11, 1, 0), exit(1150, 10, 127, 0)]);
-            let b = run(v, "roto").best.unwrap();
-            assert_eq!((b.cause, b.culprit.as_str()), ("file_missing", "roto"), "{cli}");
+            v.push(ex(1090, 12, 1, launcher));
+            v.extend(in_unit(vec![ex(1100, 11, 12, launcher)], "docker:roto"));
+            // Según quién llegue antes, muere solo o lo remata su padre.
+            let kill = Event { t: 1100, pid: 11, k: Kind::Signal { sig: 9, from: 12, from_comm: "crun".into(), kernel: false } };
+            for end in [vec![exit(1101, 11, 1, 0)], vec![kill, exit(1101, 11, 0, 9)]] {
+                let mut v = v.clone();
+                v.extend(end);
+                v.push(exit(1150, 10, 127, 0));
+                let b = run(v, "roto").best.unwrap();
+                assert_eq!((b.cause, b.culprit.as_str()), ("file_missing", "roto"), "{cli}");
+            }
         }
     }
 
