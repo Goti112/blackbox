@@ -2,6 +2,7 @@
 use crate::ebpf::{self, Probes, Raw, WKey};
 use crate::fswatch::Watcher;
 use crate::model::*;
+use crate::procconn::ProcConn;
 use crate::procfs::{self, Mount, Rates};
 use crate::store::{Limits, Writer};
 use crate::util::{now_ms, mono_ns};
@@ -35,6 +36,7 @@ struct Recorder {
     procs: HashMap<u32, Entry>,
     listeners: HashMap<(u16, String), Listener>,
     probes: Option<Probes>,
+    conn: Option<ProcConn>,
     fsw: Watcher,
     mounts: Vec<Mount>,
     written: HashMap<WKey, (u64, u64)>,
@@ -63,6 +65,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
             Err(e) => (None, e),
         }
     };
+    let conn = if probes.is_none() { ProcConn::open().ok() } else { None };
     let mut roots: Vec<PathBuf> = ["/etc", "/var/spool/cron", "/usr/local/bin", "/usr/local/sbin", "/usr/local/etc"].iter().map(PathBuf::from).collect();
     roots.extend(cfg.watch);
     roots.retain(|r| r.is_dir());
@@ -79,13 +82,13 @@ pub fn run(cfg: Config) -> Result<(), String> {
 
     let ebpf_on = probes.is_some();
     let mut r = Recorder {
-        w, probes, fsw, procs: HashMap::new(), listeners: HashMap::new(), mounts: procfs::mounts(),
+        w, probes, conn, fsw, procs: HashMap::new(), listeners: HashMap::new(), mounts: procfs::mounts(),
         written: HashMap::new(), io_prev: HashMap::new(), links: procfs::links(), dropped: 0, me: std::process::id(),
     };
     if !cfg.quiet {
         let on = |b| if b { "sí" } else { "no" };
         eprintln!("blackbox {} grabando en {}", env!("CARGO_PKG_VERSION"), cfg.dir.display());
-        eprintln!("  eBPF: {}{}", on(ebpf_on), if ebpf_on { String::new() } else { format!(" ({why}); se usará /proc, con menos detalle") });
+        eprintln!("  eBPF: {}{}", on(ebpf_on), if ebpf_on { String::new() } else { format!(" ({why}); se usará {}, con menos detalle", if r.conn.is_some() { "el proc connector" } else { "solo /proc" }) });
         eprintln!("  autoría de cambios: {}  ·  {} directorios vigilados", on(r.fsw.has_author()), r.fsw.count());
         eprintln!("  journal: {}  ·  kernel: {}", on(journal), on(kmsg));
     }
@@ -108,6 +111,9 @@ fn read1(p: &str) -> String { std::fs::read_to_string(p).unwrap_or_default().tri
 
 impl Recorder {
     fn ev(&mut self, t: i64, pid: u32, k: Kind) { self.w.event(&Event { t, pid, k }) }
+
+    /// ¿Avisa el kernel de los procesos, o hay que descubrirlos mirando?
+    fn live(&self) -> bool { self.probes.is_some() || self.conn.is_some() }
 
     fn first_scan(&mut self) {
         for pid in procfs::pids() {
@@ -157,7 +163,10 @@ impl Recorder {
                     self.snapshot();
                 }
             }
-            std::thread::sleep(Duration::from_millis(100));
+            match &self.conn {
+                Some(c) => c.wait(100),
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
         }
         self.drain(rx);
         self.report_writes(now_ms(), true);
@@ -167,6 +176,9 @@ impl Recorder {
         let mut raws = vec![];
         if let Some(p) = &mut self.probes {
             p.drain(|r| raws.push(*r));
+        }
+        if let Some(c) = &self.conn {
+            c.drain(|r| raws.push(r));
         }
         let off = now_ms() - mono_ns() as i64 / 1_000_000;
         for r in &raws {
@@ -262,6 +274,13 @@ impl Recorder {
             return;
         }
         match r.kind {
+            ebpf::EXEC if self.conn.is_some() => {
+                // El aviso solo trae el PID. Si ya murió, no hay de dónde sacar más.
+                if let Some(st) = procfs::stat(r.pid) {
+                    let p = Proc { start: t, ..procfs::read_proc(r.pid, &st) };
+                    self.learn(t, p);
+                }
+            }
             ebpf::EXEC => {
                 let mut cmd = crate::redact::args(&procfs::split_args(&r.data[..(r.n as usize).min(255)]));
                 if cmd.is_empty() {
@@ -271,10 +290,15 @@ impl Recorder {
                 self.learn(t, Proc { pid: r.pid, ppid: r.ppid, comm: r.comm(), cmd, uid: r.uid, login: r.login(), unit, start: t });
             }
             ebpf::EXIT => {
-                self.known(r, t);
+                if self.conn.is_none() {
+                    self.known(r, t);
+                } else if self.procs.get(&r.pid).is_none_or(|e| e.dead.is_some()) {
+                    return; // vivió menos que nuestro sondeo
+                }
+                let comm = if self.conn.is_some() { self.procs[&r.pid].p.comm.clone() } else { r.comm() };
                 let (sig, code) = (r.a & 0x7f, (r.a >> 8) & 0xff);
                 let last_open = (r.a != 0 && r.b != 0).then(|| (r.text(), r.b)).filter(|(p, _)| !p.is_empty());
-                self.ev(t, r.pid, Kind::Exit { comm: r.comm(), code, sig, last_open, known: true });
+                self.ev(t, r.pid, Kind::Exit { comm, code, sig, last_open, known: true });
                 if let Some(e) = self.procs.get_mut(&r.pid) {
                     e.dead = Some(Instant::now());
                 }
@@ -335,7 +359,7 @@ impl Recorder {
             alive.insert(pid);
             procfs::process(pid, &st, rates, dt, &mut out);
             match self.procs.get(&pid) {
-                Some(e) if e.dead.is_none() && (self.probes.is_some() || (e.p.comm == st.comm)) => {}
+                Some(e) if e.dead.is_none() && (self.live() || e.p.comm == st.comm) => {}
                 _ => fresh.push((pid, st)),
             }
             // Descriptores: solo si van camino del límite.
@@ -352,9 +376,9 @@ impl Recorder {
         // Lo que murió antes del recorrido ya está en el anillo: vaciarlo primero.
         self.drain(rx);
         for (pid, st) in fresh {
-            if self.procs.get(&pid).is_none_or(|e| e.dead.is_some() || (self.probes.is_none() && e.p.comm != st.comm)) {
+            if self.procs.get(&pid).is_none_or(|e| e.dead.is_some() || (!self.live() && e.p.comm != st.comm)) {
                 let p = procfs::read_proc(pid, &st);
-                let t = if self.probes.is_none() { p.start.clamp(now - 2 * dt, now) } else { now };
+                let t = if !self.live() { p.start.clamp(now - 2 * dt, now) } else { now };
                 self.learn(t, p);
             }
         }

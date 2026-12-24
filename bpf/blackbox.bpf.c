@@ -25,6 +25,8 @@ static u64 (*bpf_get_current_pid_tgid)(void) = (void *)14;
 static u64 (*bpf_get_current_uid_gid)(void) = (void *)15;
 static long (*bpf_get_current_comm)(void *, u32) = (void *)16;
 static u64 (*bpf_get_current_task)(void) = (void *)35;
+struct task_struct;
+static struct task_struct *(*bpf_get_current_task_btf)(void) = (void *)158;
 static long (*bpf_probe_read_user)(void *, u32, const void *) = (void *)112;
 static long (*bpf_probe_read_kernel)(void *, u32, const void *) = (void *)113;
 static long (*bpf_probe_read_user_str)(void *, u32, const void *) = (void *)114;
@@ -54,7 +56,7 @@ struct task_struct {
 #if defined(__TARGET_ARCH_x86)
 struct pt_regs { unsigned long r10, dx, si, di, orig_ax; } CORE;
 #define ARG4(r) (r)->r10
-#define SYSCALL_NR(d, r) READ(d, (r)->orig_ax)
+#define SYSCALL_NR(d, r) d = (r)->orig_ax
 #define NR_clone 56
 #define NR_clone3 435
 #define NR_fork 57
@@ -78,7 +80,7 @@ struct pt_regs { unsigned long r10, dx, si, di, orig_ax; } CORE;
 #elif defined(__TARGET_ARCH_arm64)
 struct pt_regs { u64 regs[31]; s32 syscallno; } CORE;
 #define ARG4(r) (r)->regs[3]
-#define SYSCALL_NR(d, r) do { s32 _n = -1; READ(_n, (r)->syscallno); d = _n; } while (0)
+#define SYSCALL_NR(d, r) d = (r)->syscallno
 #define NR_clone 220
 #define NR_clone3 435
 #define NR_fork -2
@@ -288,19 +290,24 @@ int bb_sock(struct tp_sock *c) {
 }
 
 // Dispositivo del archivo normal abierto en `fd`; 0 si no lo es.
+// Con punteros BTF el verificador permite leer directamente, sin llamar a
+// bpf_probe_read: esto se ejecuta en cada escritura de la máquina.
 INLINE u32 fd_dev(struct task_struct *t, u32 fd) {
-    struct files_struct *fs = 0; struct fdtable *ft = 0; struct file **arr = 0, *f = 0;
-    struct inode *in = 0; struct super_block *sb = 0;
-    u16 mode = 0; unsigned int max = 0; u32 dev = 0;
-    READ(fs, t->files); if (!fs) return 0;
-    READ(ft, fs->fdt); if (!ft) return 0;
-    READ(max, ft->max_fds); if (fd >= max) return 0;
-    READ(arr, ft->fd); if (!arr) return 0;
-    bpf_probe_read_kernel(&f, sizeof(f), arr + fd); if (!f) return 0;
-    READ(in, f->f_inode); if (!in) return 0;
+    struct fdtable *ft = t->files->fdt;
+    if (fd >= ft->max_fds) return 0;
+    struct file *f = 0;
+    struct inode *in = 0;
+    struct super_block *sb = 0;
+    u16 mode = 0;
+    u32 dev = 0;
+    bpf_probe_read_kernel(&f, sizeof(f), ft->fd + fd);
+    if (!f) return 0;
+    READ(in, f->f_inode);
+    if (!in) return 0;
     READ(mode, in->i_mode);
     if ((mode & 0170000) != 0100000) return 0;
-    READ(sb, in->i_sb); if (!sb) return 0;
+    READ(sb, in->i_sb);
+    if (!sb) return 0;
     READ(dev, sb->s_dev);
     return dev;
 }
@@ -323,8 +330,8 @@ INLINE int is_open(long nr) { return nr == NR_openat || nr == NR_open || nr == N
 
 INLINE void failed_open(struct pt_regs *regs, long nr, long ret) {
     const char *upath = 0;
-    if (nr == NR_open || nr == NR_execve) READ(upath, ARG1(regs));
-    else READ(upath, ARG2(regs));
+    if (nr == NR_open || nr == NR_execve) upath = (typeof(upath))ARG1(regs);
+    else upath = (typeof(upath))ARG2(regs);
     u32 z = 0, pid = bpf_get_current_pid_tgid() >> 32;
     struct lastopen *lo = bpf_map_lookup_elem(&SCRATCH, &z);
     if (!lo) return;
@@ -356,33 +363,32 @@ INLINE long out_fd(long nr, struct pt_regs *regs) {
     switch (nr) {
     case NR_write: case NR_pwrite64: case NR_writev: case NR_pwritev:
     case NR_pwritev2: case NR_sendfile: case NR_fallocate:
-        READ(fd, ARG1(regs)); break;
+        fd = (typeof(fd))ARG1(regs); break;
     case NR_copy_file_range: case NR_splice:
-        READ(fd, ARG3(regs)); break;
+        fd = (typeof(fd))ARG3(regs); break;
     }
     return (long)(int)fd;
 }
 
-struct raw_args { u64 args[2]; };
-SEC("raw_tracepoint/sys_exit")
-int bb_sysexit(struct raw_args *ctx) {
-    struct pt_regs *regs = (void *)ctx->args[0];
-    long ret = (long)ctx->args[1];
+SEC("tp_btf/sys_exit")
+int bb_sysexit(u64 *ctx) {
+    struct pt_regs *regs = (void *)ctx[0];
+    long ret = (long)ctx[1];
     long nr = -1;
     if (ret >= 0) {
         SYSCALL_NR(nr, regs);
         unsigned long len = ret;
         if (is_open(nr)) { // O_CREAT: para saber quién agota los inodos
             if (nr == NR_openat2) return 0;
-            if (nr == NR_open) READ(len, ARG2(regs));
-            else READ(len, ARG3(regs));
-            if (len & 0100) count_write((void *)bpf_get_current_task(), ret, 0, 1);
+            if (nr == NR_open) len = (typeof(len))ARG2(regs);
+            else len = (typeof(len))ARG3(regs);
+            if (len & 0100) count_write(bpf_get_current_task_btf(), ret, 0, 1);
             return 0;
         }
         long fd = out_fd(nr, regs);
         if (fd < 0) return 0;
-        if (nr == NR_fallocate) READ(len, ARG4(regs));
-        if (len) count_write((void *)bpf_get_current_task(), fd, len, 0);
+        if (nr == NR_fallocate) len = (typeof(len))ARG4(regs);
+        if (len) count_write(bpf_get_current_task_btf(), fd, len, 0);
         return 0;
     }
     if (ret < -200) return 0; // -ERESTART* internos
@@ -406,22 +412,22 @@ int bb_sysexit(struct raw_args *ctx) {
     }
     struct event *e = ev_new(EV_ERR);
     if (!e) return 0;
-    fill_task(e, (void *)bpf_get_current_task());
+    fill_task(e, bpf_get_current_task_btf());
     e->a = err;
     e->b = nr;
     e->n = n;
     if (is_open(nr) || nr == NR_execve) {
         const char *upath = 0;
-        if (nr == NR_open || nr == NR_execve) READ(upath, ARG1(regs));
-        else READ(upath, ARG2(regs));
+        if (nr == NR_open || nr == NR_execve) upath = (typeof(upath))ARG1(regs);
+        else upath = (typeof(upath))ARG2(regs);
         bpf_probe_read_user_str(e->data, 200, upath);
     }
     long fd = out_fd(nr, regs);
-    if (fd >= 0) *(u32 *)e->addr = fd_dev((void *)bpf_get_current_task(), fd); // en qué disco
+    if (fd >= 0) *(u32 *)e->addr = fd_dev(bpf_get_current_task_btf(), fd); // en qué disco
     if (nr == NR_bind) {
         struct { u16 family, port; } sa = {};
         const void *usa = 0;
-        READ(usa, ARG2(regs));
+        usa = (typeof(usa))ARG2(regs);
         bpf_probe_read_user(&sa, sizeof(sa), usa);
         e->family = sa.family;
         e->dport = sa.port >> 8 | sa.port << 8;

@@ -524,7 +524,13 @@ impl<'a> Ctx<'a> {
         }
         let ev = self.events(t - 95_000, t + 200).iter().rev().filter(|e| e.pid == l.p.pid || (fam.contains(&e.pid) && self.w.get(l.p.ppid, t).is_some_and(|p| p.p.pid == e.pid)))
             .find(|e| matches!(&e.k, Kind::Signal { sig, kernel: false, from, .. } if !fam.contains(from) && (*sig == l.sig || (l.sig == 0 && matches!(sig, 1 | 2 | 15) && (l.code == 128 + sig || l.code == 0 || t - e.t < 10_000)))));
-        let Some(mut e) = ev else { return };
+        let Some(mut e) = ev else {
+            if l.known && matches!(l.sig, 9 | 15) && !self.oomed(l) {
+                let sn = sig_name(l.sig);
+                out.push(Finding { cause: "killed", score: 0.66, title: tr!("alguien mató a {name} con {sn}, pero no consta quién", "someone killed {name} with {sn}, but there is no record of who"), culprit: String::new(), steps: vec![] });
+            }
+            return;
+        };
         // sudo y compañía reenvían la señal que reciben: seguirla hasta quien la originó.
         for _ in 0..3 {
             let Kind::Signal { sig: s0, from: f0, .. } = &e.k else { return };
@@ -614,7 +620,7 @@ impl<'a> Ctx<'a> {
             // Muchos programas prueban un puerto y pasan al siguiente: si no murió enseguida, es dudoso.
             let soon = t - e.t < 15_000;
             let by = if culprit.is_empty() { String::new() } else { tr!(": lo tiene {culprit}", ": held by {culprit}") };
-            out.push(Finding { cause: "port_conflict", score: if in_use.is_some() || soon { 0.95 } else { 0.35 }, title: tr!("puerto {ps} ocupado{by}", "port {ps} already in use{by}"), culprit, steps });
+            out.push(Finding { cause: "port_conflict", score: if port.is_none() { 0.8 } else if in_use.is_some() || soon { 0.95 } else { 0.35 }, title: tr!("puerto {ps} ocupado{by}", "port {ps} already in use{by}"), culprit, steps });
         }
 
         // Descriptores de archivo
