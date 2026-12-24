@@ -178,7 +178,7 @@ pub fn main() -> Result<(), String> {
             let w = World::build(&d);
             let g = grep.map(|g| g.to_lowercase());
             let mut shown = 0;
-            for e in d.events.iter().filter(|e| e.t >= a && !matches!(e.k, Kind::Snapshot { .. })) {
+            for e in d.events.iter().filter(|e| e.t >= a && !matches!(e.k, Kind::Snapshot { .. } | Kind::Users { .. })) {
                 let v = serde_json::to_value(e).map_err(|e| e.to_string())?;
                 let k = v["k"].as_str().unwrap_or("");
                 if !kind.is_empty() && !kind.iter().any(|x| x == k) {
@@ -316,6 +316,7 @@ pub fn describe(e: &Event, w: &World) -> String {
     match &e.k {
         Kind::Start { host, kernel, ebpf, .. } => tr!("empieza la grabación en {host} (Linux {kernel}, eBPF: {ebpf})", "recording starts on {host} (Linux {kernel}, eBPF: {ebpf})"),
         Kind::Stop => tr!("termina la grabación", "recording stops"),
+        Kind::Users { names } => format!("{} usuarios", names.len()),
         Kind::Snapshot { procs, .. } => format!("{} procesos", procs.len()),
         Kind::Exec { p } => format!("{n} {} ({})", clip(&p.cmd, 160), user_name(p.login.unwrap_or(p.uid))),
         Kind::Exit { code, sig, known, last_open, .. } => {

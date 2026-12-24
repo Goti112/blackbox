@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Caja negra para servidores Linux: rebobina y averigua qué pasó"
 license = "GPL-2.0-only"
-rust-version = "1.85"
+rust-version = "1.87"
 
 [dependencies]
 aya = "0.14"

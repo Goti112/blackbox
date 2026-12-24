@@ -46,6 +46,8 @@ pub enum Kind {
     Stop,
     /// Foto completa al abrir cada segmento, para no depender de los anteriores.
     Snapshot { procs: Vec<Proc>, listeners: Vec<Listener> },
+    /// Quién es cada UID en la máquina grabada: donde se analice puede ser otro.
+    Users { names: Vec<(u32, String)> },
     Exec { #[serde(flatten)] p: ExecInfo },
     Exit {
         comm: String,

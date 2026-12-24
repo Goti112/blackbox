@@ -36,6 +36,7 @@ struct Recorder {
     procs: HashMap<u32, Entry>,
     listeners: HashMap<(u16, String), Listener>,
     probes: Option<Probes>,
+    users: Vec<(u32, String)>,
     conn: Option<ProcConn>,
     fsw: Watcher,
     mounts: Vec<Mount>,
@@ -48,6 +49,14 @@ struct Recorder {
 
 pub fn run(cfg: Config) -> Result<(), String> {
     let began = now_ms(); // antes que cualquier hilo que pueda generar eventos
+    // Cuando falta memoria el kernel desaloja el código de los programas, y es
+    // justo entonces cuando hay que seguir midiendo. Solo se ancla lo que se usa.
+    unsafe {
+        let all = libc::rlimit { rlim_cur: libc::RLIM_INFINITY, rlim_max: libc::RLIM_INFINITY };
+        if libc::setrlimit(libc::RLIMIT_MEMLOCK, &all) == 0 {
+            libc::mlockall(libc::MCL_CURRENT | libc::MCL_FUTURE | libc::MCL_ONFAULT);
+        }
+    }
     unsafe {
         let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
         libc::signal(libc::SIGTERM, h);
@@ -82,7 +91,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
 
     let ebpf_on = probes.is_some();
     let mut r = Recorder {
-        w, probes, conn, fsw, procs: HashMap::new(), listeners: HashMap::new(), mounts: procfs::mounts(),
+        w, probes, users: Default::default(), conn, fsw, procs: HashMap::new(), listeners: HashMap::new(), mounts: procfs::mounts(),
         written: HashMap::new(), io_prev: HashMap::new(), links: procfs::links(), dropped: 0, me: std::process::id(),
     };
     if !cfg.quiet {
@@ -128,7 +137,7 @@ impl Recorder {
         }
         // Lo ya escrito antes de empezar no cuenta.
         if self.probes.is_none() {
-            let _ = self.poll_io(now_ms(), true);
+            self.poll_io(now_ms(), true);
         }
         self.snapshot();
     }
@@ -137,6 +146,8 @@ impl Recorder {
         let procs = self.procs.values().filter(|e| e.dead.is_none()).map(|e| e.p.clone()).collect();
         let listeners = self.listeners.values().cloned().collect();
         self.ev(now_ms(), 0, Kind::Snapshot { procs, listeners });
+        self.users = crate::util::local_users();
+        self.ev(now_ms(), 0, Kind::Users { names: self.users.clone() });
     }
 
     fn main_loop(&mut self, rx: &Receiver<Event>, interval: i64) {
@@ -415,6 +426,11 @@ impl Recorder {
             }
         }
         if slow {
+            let u = crate::util::local_users();
+            if u != self.users {
+                self.ev(now, 0, Kind::Users { names: u.clone() });
+                self.users = u;
+            }
             let l = procfs::links();
             for (k, up) in &l {
                 if self.links.get(k).is_some_and(|o| o != up) {
