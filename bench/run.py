@@ -483,7 +483,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--only")
-    ap.add_argument("--set", default="ajuste", choices=["ajuste", "reserva"])
+    ap.add_argument("--set", default="ajuste", choices=["ajuste", "reserva", "reserva2"])
     ap.add_argument("--bin", default=str(ROOT / "target/release/blackbox"))
     ap.add_argument("--no-ebpf", action="store_true")
     ap.add_argument("--out")
@@ -499,10 +499,10 @@ def main():
         p = BASE / "bin" / n
         p.write_text(LAUNCH)
         p.chmod(0o755)
-    if a.set == "reserva":
-        sys.modules['run'] = sys.modules['__main__']
-        import reserva
-        pool = reserva.RESERVA
+    if a.set != "ajuste":
+        import importlib
+        sys.modules["run"] = sys.modules["__main__"]
+        pool = importlib.import_module(a.set).POOL
     else:
         pool = AJUSTE
     if a.only:

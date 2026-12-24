@@ -164,19 +164,20 @@ impl<'a> Ctx<'a> {
         &e[i.min(j)..j]
     }
 
-    /// PID, hijos y compañeros de unidad: el error puede sufrirlo un worker.
+    /// PID, descendientes y compañeros de unidad: el error puede sufrirlo un worker.
+    /// Solo los que seguían vivos poco antes de `t`.
     fn family(&self, l: &Life, t: i64) -> HashSet<u32> {
+        let near = |x: &&Life| x.p.start <= t && x.end.is_none_or(|e| e >= l.p.start.max(t - 10 * MIN));
         let mut set = HashSet::from([l.p.pid]);
-        let live: Vec<&Life> = self.w.lives.iter().filter(|x| x.p.start <= t && x.end.is_none_or(|e| e >= l.p.start)).collect();
-        for _ in 0..4 {
-            let n = set.len();
-            for x in &live {
-                if set.contains(&x.p.ppid) || (l.p.unit.ends_with(".service") && x.p.unit == l.p.unit) {
-                    set.insert(x.p.pid);
+        if l.p.unit.ends_with(".service") {
+            set.extend(self.w.in_unit(&l.p.unit).filter(near).map(|x| x.p.pid));
+        }
+        let mut todo: Vec<u32> = set.iter().copied().collect();
+        while let Some(p) = todo.pop() {
+            for x in self.w.children(p).filter(near) {
+                if p > 1 && set.insert(x.p.pid) {
+                    todo.push(x.p.pid);
                 }
-            }
-            if set.len() == n {
-                break;
             }
         }
         set.remove(&1);
@@ -800,7 +801,7 @@ impl<'a> Ctx<'a> {
         let quick = t - l.p.start < 20_000;
         let by_itself = l.code != 0 || matches!(l.sig, 4 | 6 | 7 | 8 | 11);
         // Última vez que este programa arrancó y aguantó: los cambios previos quedan exculpados.
-        let good = self.w.lives.iter().filter(|x| x.p.start < l.p.start && !x.replaced && x.p.pid != l.p.pid && label(&x.p) == name && x.p.unit == l.p.unit)
+        let good = self.w.same_program(l).filter(|x| x.p.start < l.p.start && !x.replaced && x.p.pid != l.p.pid)
             .filter(|x| x.end.unwrap_or(i64::MAX) - x.p.start > 20_000 || x.end.is_some_and(|_| !x.failed() || x.sig == 15) || (x.end.unwrap_or(0) - x.p.start) > 2 * (t - l.p.start).max(1000))
             .map(|x| x.p.start).max();
         let mut best: Option<(f32, &Event)> = None;
@@ -937,11 +938,14 @@ impl<'a> Ctx<'a> {
                 }
             }
             None => v.retain(|l| {
+                if !l.failed() {
+                    return false;
+                }
                 // De un servicio cuenta el proceso principal; de cron, el trabajo entero.
                 let parent = self.w.get(l.p.ppid, l.p.start);
                 let by_cron = parent.is_some_and(|p| matches!(p.p.comm.as_str(), "cron" | "crond"));
                 let top = by_cron || l.p.ppid <= 1 || parent.is_none_or(|p| p.p.unit != l.p.unit);
-                let daemon = (top && (l.p.unit.ends_with(".service") || l.p.unit.starts_with("docker:"))) || by_cron || self.listened(l);
+                let daemon = (top && (l.p.unit.ends_with(".service") || l.p.unit.starts_with("docker:"))) || by_cron || self.w.listened(l);
                 let shell = SHELLS.contains(&l.p.comm.trim_start_matches('-')) && label(&l.p) == l.p.comm;
                 (l.failed() && daemon && !shell && !(l.p.comm.starts_with("sshd") && l.p.ppid > 1) && l.sig != 2 && l.sig != 13) || matches!(l.sig, 4 | 6 | 7 | 8 | 11) || self.oomed(l)
             }),
@@ -949,9 +953,9 @@ impl<'a> Ctx<'a> {
         v.sort_by_key(|l| l.end);
         let mut out: Vec<&Life> = vec![];
         // ¿Funcionó bien entre un fallo y otro? Entonces son dos averías.
-        let healthy_between = |a: &Life, b: &Life| self.w.lives.iter().any(|x| {
+        let healthy_between = |a: &Life, b: &Life| self.w.same_program(b).any(|x| {
             let up = x.end.unwrap_or(i64::MAX).min(b.end.unwrap()) - x.p.start;
-            !x.replaced && x.p.start >= a.end.unwrap() && x.p.start <= b.p.start && label(&x.p) == label(&b.p) && x.p.unit == b.p.unit
+            !x.replaced && x.p.start >= a.end.unwrap() && x.p.start <= b.p.start
                 && up >= 3000 && (x.p.pid != b.p.pid || up > 20_000) && (!x.failed() || self.orderly(x) || up > 20_000)
         });
         for l in v {
@@ -967,13 +971,6 @@ impl<'a> Ctx<'a> {
     }
 
     fn orderly(&self, l: &Life) -> bool { matches!(l.sig, 1 | 2 | 15) || l.code == 143 || l.code == 130 }
-    fn listened(&self, l: &Life) -> bool {
-        self.d.events.iter().any(|e| match &e.k {
-            Kind::Listen { .. } => e.pid == l.p.pid && e.t >= l.p.start && l.end.is_none_or(|x| e.t <= x + 1000),
-            Kind::Snapshot { listeners, .. } => listeners.iter().any(|x| x.pid == l.p.pid) && l.alive(e.t),
-            _ => false,
-        })
-    }
     fn oomed(&self, l: &Life) -> bool {
         let t = l.end.unwrap_or(0);
         l.sig == 9 && self.events(t - 10_000, t + 1000).iter().any(|e| e.pid == l.p.pid && matches!(e.k, Kind::Oom { .. }))

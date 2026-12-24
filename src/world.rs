@@ -27,6 +27,11 @@ impl Life {
 pub struct World {
     pub lives: Vec<Life>,
     by_pid: HashMap<u32, Vec<usize>>,
+    kids: HashMap<u32, Vec<usize>>,
+    units: HashMap<String, Vec<usize>>,
+    /// Mismo programa en la misma unidad: sus ejecuciones anteriores y posteriores.
+    kin: HashMap<(String, String), Vec<usize>>,
+    listened: HashMap<u32, Vec<i64>>,
 }
 
 impl World {
@@ -34,8 +39,11 @@ impl World {
         let mut w = World::default();
         for e in &d.events {
             match &e.k {
-                Kind::Snapshot { procs, .. } => {
+                Kind::Snapshot { procs, listeners } => {
                     let set: HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+                    for l in listeners {
+                        w.listened.entry(l.pid).or_default().push(e.t);
+                    }
                     for p in procs {
                         w.start(p.clone(), e.t);
                     }
@@ -55,10 +63,30 @@ impl World {
                         }
                     }
                 }
+                Kind::Listen { .. } => w.listened.entry(e.pid).or_default().push(e.t),
                 _ => {}
             }
         }
+        for (i, l) in w.lives.iter().enumerate() {
+            w.kids.entry(l.p.ppid).or_default().push(i);
+            if l.p.unit.ends_with(".service") {
+                w.units.entry(l.p.unit.clone()).or_default().push(i);
+            }
+            w.kin.entry((crate::analyze::label(&l.p), l.p.unit.clone())).or_default().push(i);
+        }
         w
+    }
+
+    fn pick<'a>(&'a self, v: Option<&'a Vec<usize>>) -> impl Iterator<Item = &'a Life> {
+        v.into_iter().flatten().map(|i| &self.lives[*i])
+    }
+    pub fn children(&self, pid: u32) -> impl Iterator<Item = &Life> { self.pick(self.kids.get(&pid)) }
+    pub fn in_unit(&self, unit: &str) -> impl Iterator<Item = &Life> { self.pick(self.units.get(unit)) }
+    pub fn same_program(&self, l: &Life) -> impl Iterator<Item = &Life> {
+        self.pick(self.kin.get(&(crate::analyze::label(&l.p), l.p.unit.clone())))
+    }
+    pub fn listened(&self, l: &Life) -> bool {
+        self.listened.get(&l.p.pid).is_some_and(|v| v.iter().any(|t| *t >= l.p.start && l.end.is_none_or(|x| *t <= x + 1000)))
     }
 
     fn start(&mut self, p: Proc, t: i64) {

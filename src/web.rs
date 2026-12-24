@@ -111,7 +111,7 @@ fn handle(mut c: TcpStream, dir: &Path, token: &str) -> std::io::Result<()> {
 
 fn api(dir: &Path, name: &str, q: &HashMap<String, String>) -> Result<Value, String> {
     let num = |k: &str| q.get(k).and_then(|v| v.parse::<i64>().ok()).ok_or_else(|| format!("falta «{k}»"));
-    let load = |a: i64, b: i64, w: &dyn Fn(&str) -> bool| store::load(dir, a, b, w).map_err(|e| e.to_string());
+    let load = |a: i64, b: i64, w: &(dyn Fn(&str) -> bool + Sync)| store::load(dir, a, b, w).map_err(|e| e.to_string());
     let span = || -> Result<(i64, i64), String> {
         let (a, b) = (num("from")?, num("to")?);
         if a >= b { Err("periodo vacío".into()) } else { Ok((a, b)) }
