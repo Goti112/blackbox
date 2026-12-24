@@ -282,18 +282,39 @@ fn seg_path(dir: &Path, n: u64) -> PathBuf { dir.join(format!("{n:08}.seg")) }
 fn wal_path(dir: &Path, n: u64) -> PathBuf { dir.join(format!("{n:08}.wal")) }
 
 /// Lee lo grabado que cubra `[t0, t1]`. Es seguro mientras se está grabando.
-pub fn load(dir: &Path, t0: i64, t1: i64, want: &dyn Fn(&str) -> bool) -> io::Result<Data> {
+pub fn load(dir: &Path, t0: i64, t1: i64, want: &(dyn Fn(&str) -> bool + Sync)) -> io::Result<Data> {
+    let all: Vec<(u64, bool)> = list(dir)?.into_iter().map(|(n, (seg, _))| (n, seg)).collect();
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let mut out = Data::default();
-    for (n, (seg, _)) in list(dir)? {
-        // Entre listar y abrir, el WAL puede haberse convertido en segmento.
-        let mut done = seg && try_seg(dir, n, t0, t1, want, &mut out);
-        if !done {
-            done = load_wal(&wal_path(dir, n), t1, want, &mut out).is_ok();
+    std::thread::scope(|sc| {
+        let parts: Vec<_> = all.chunks(all.len().div_ceil(cpus).max(1)).map(|c| {
+            sc.spawn(move || {
+                let mut out = Data::default();
+                for &(n, seg) in c {
+                    // Entre listar y abrir, el WAL puede haberse convertido en segmento.
+                    let mut done = seg && try_seg(dir, n, t0, t1, want, &mut out);
+                    if !done {
+                        done = load_wal(&wal_path(dir, n), t1, want, &mut out).is_ok();
+                    }
+                    if !done && !seg {
+                        try_seg(dir, n, t0, t1, want, &mut out);
+                    }
+                }
+                out
+            })
+        }).collect();
+        for p in parts {
+            let d = p.join().unwrap_or_else(|_| Data { corrupt: 1, ..Default::default() });
+            out.events.extend(d.events);
+            out.corrupt += d.corrupt;
+            for (k, v) in d.series {
+                match out.series.get_mut(&k) {
+                    Some(s) => s.extend(v),
+                    None => { out.series.insert(k, v); }
+                }
+            }
         }
-        if !done && !seg {
-            try_seg(dir, n, t0, t1, want, &mut out);
-        }
-    }
+    });
     out.events.sort_by_key(|e| e.t);
     for s in out.series.values_mut() {
         if !s.is_sorted_by_key(|p| p.0) {
@@ -349,7 +370,7 @@ pub struct Limits { pub max_bytes: u64, pub max_age_ms: i64, pub seg_ms: i64, pu
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_bytes: 1 << 30, max_age_ms: 14 * 86_400_000, seg_ms: 600_000, seg_bytes: 24 << 20, ballast: 16 << 20 }
+        Limits { max_bytes: 1 << 30, max_age_ms: 14 * 86_400_000, seg_ms: 600_000, seg_bytes: 8 << 20, ballast: 16 << 20 }
     }
 }
 
@@ -748,6 +769,51 @@ mod tests {
         drop(Writer::open(&d, lim(), 0).unwrap());
         assert_eq!(all(&d).events.len(), 1);
         fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Un día de servidor movido: 5 procesos nuevos por segundo y 200 vivos.
+    /// BBX_PERF=/ruta cargo test --release dia_entero -- --ignored
+    #[test]
+    #[ignore]
+    fn dia_entero() {
+        let d = PathBuf::from(std::env::var("BBX_PERF").expect("BBX_PERF"));
+        let _ = fs::remove_dir_all(&d);
+        let end = crate::util::now_ms();
+        let t0 = end - 86_400_000;
+        let mut w = Writer::open(&d, Limits { ballast: 0, ..Default::default() }, t0).unwrap();
+        let mut s = 7;
+        let ex = |t, pid, ppid, cmd: String| {
+            let comm = cmd.split(' ').next().unwrap().rsplit('/').next().unwrap().to_string();
+            Event { t, pid, k: Kind::Exec { p: crate::model::ExecInfo { ppid, comm, cmd, uid: 0, login: None, unit: "app.service".into(), start: t } } }
+        };
+        for p in 100..300 {
+            w.event(&ex(t0, p, 1, format!("/usr/bin/servicio{p} --conf /etc/servicio{p}.conf")));
+        }
+        let mut pid = 1000;
+        for i in 0..43_200i64 {
+            let t = t0 + i * 2000;
+            for k in 0..10 {
+                pid = 1000 + (pid - 999) % 60_000;
+                w.event(&ex(t + k * 190, pid, 100 + (rng(&mut s) % 200) as u32, format!("/usr/bin/tarea --id {}", rng(&mut s) % 1000)));
+                let code = i32::from(rng(&mut s) % 50 == 0);
+                w.event(&Event { t: t + k * 190 + 90, pid, k: Kind::Exit { comm: "tarea".into(), code, sig: 0, last_open: None, known: true } });
+            }
+            if i % 400 == 399 {
+                let p = 100 + (i / 400 % 200) as u32;
+                w.event(&Event { t: t + 1990, pid: p, k: Kind::Exit { comm: "servicio".into(), code: 1, sig: 0, last_open: None, known: true } });
+                w.event(&ex(t + 1999, p, 1, format!("/usr/bin/servicio{p} --conf /etc/servicio{p}.conf")));
+            }
+            let mut v = vec![("tick".to_string(), 2000), ("cpu.user".into(), (rng(&mut s) % 100) as i64 * 50), ("cpu.sys".into(), 200), ("mem.total".into(), 16 << 30), ("mem.avail".into(), (8 << 30) + ((rng(&mut s) % 64) as i64 * (1 << 20))), ("fs./.total".into(), 100 << 30), ("fs./.avail".into(), (50i64 << 30) - i * 4096)];
+            for p in 100..300 {
+                v.push((format!("p.{p}.rss"), (50 << 20) + ((rng(&mut s) % 4) as i64) * 262_144));
+                v.push((format!("p.{p}.cpu"), if rng(&mut s) % 10 == 0 { 50 } else { 0 }));
+            }
+            w.sample(t, &v);
+            if w.flush(t) {
+                w.rotate(t).unwrap();
+            }
+        }
+        w.close(end);
     }
 
     #[test]

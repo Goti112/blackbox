@@ -103,7 +103,7 @@ const clock=t=>{const d=new Date(t);return p2(d.getHours())+":"+p2(d.getMinutes(
 const day=t=>{const d=new Date(t);return d.getFullYear()+"-"+p2(d.getMonth()+1)+"-"+p2(d.getDate())};
 const when=(t,ref)=>(day(t)===day(ref)?"":day(t)+" ")+clock(t);
 const bytes=b=>{const u=["B","KB","MB","GB","TB"];let i=0;b=b||0;while(Math.abs(b)>=1024&&i<4){b/=1024;i++}return(i&&Math.abs(b)<100?b.toFixed(1):Math.round(b))+" "+u[i]};
-let info,view={a:0,b:0},t0=0,ov=null,incidents=[],playing=null,range=3600e3,seq=0,live=true;
+let info,view={a:0,b:0},t0=0,ov=null,incidents=[],playing=null,range=3600e3,seq=0,live=true,fresh=Date.now();
 
 async function api(path,q){
   if(DATA){
@@ -252,7 +252,7 @@ guard(async()=>{
   for(const[n,ms]of rs){const b=el("button","",n);b.dataset.ms=ms;b.onclick=()=>setRange(ms,ms?Math.min(info.t1,Math.max(t0+ms/2,info.t0+ms)):0);$("ranges").append(b)}
   t0=info.t1;showWhy(null);W=$("tl").clientWidth;setRange(DATA||info.t1-info.t0<36e5?0:36e5);await state();
   // En directo mientras nadie haya movido el cabezal.
-  if(!DATA)setInterval(guard(async()=>{if(document.hidden||playing)return;const i=await api("info");info.t1=i.t1;if(live){t0=i.t1;setRange(range<0?36e5:range);await state()}}),5000);
+  if(!DATA)setInterval(guard(async()=>{if(document.hidden||playing)return;const i=await api("info");info.t1=i.t1;if(live&&Date.now()-fresh>=Math.max(4500,(view.b-view.a)/300)){fresh=Date.now();t0=i.t1;setRange(range<0?36e5:range);await state()}}),5000);
 })();
 </script>
 </body>

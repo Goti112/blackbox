@@ -225,5 +225,5 @@ while True:
     return expect(e.name, e.wait_end(p), "bad_config", "rules.yaml")
 
 
-RESERVA = [disk_python_job, disk_many_copies, worker_hits_error, port_changed_in_config, chain_of_three, script_edited, module_removed,
+POOL = [disk_python_job, disk_many_copies, worker_hits_error, port_changed_in_config, chain_of_three, script_edited, module_removed,
            slow_leak_fd, thread_limit, restarted_by_hand, oom_neighbour, remote_refused, probes_ports_then_dies, innocent_enospc, reload_breaks]

@@ -177,6 +177,7 @@ pub fn main() -> Result<(), String> {
             let d = read(&dir, a, b, &|_| false)?;
             let w = World::build(&d);
             let g = grep.map(|g| g.to_lowercase());
+            let mut shown = 0;
             for e in d.events.iter().filter(|e| e.t >= a && !matches!(e.k, Kind::Snapshot { .. })) {
                 let v = serde_json::to_value(e).map_err(|e| e.to_string())?;
                 let k = v["k"].as_str().unwrap_or("");
@@ -190,7 +191,11 @@ pub fn main() -> Result<(), String> {
                 if g.as_ref().is_some_and(|g| !text.to_lowercase().contains(g)) {
                     continue;
                 }
+                shown += 1;
                 if json { println!("{v}") } else { println!("{}  {:<9} {}", dim(&fmt_rel_day(e.t, b)), k, text) }
+            }
+            if shown == 0 && !json {
+                println!("{}", tr!("Nada que mostrar entre {} y {}. Con --all salen también los procesos que acaban bien.", "Nothing to show between {} and {}. Use --all to include processes that ended well.", fmt_full(a), fmt_full(b)));
             }
             Ok(())
         }
@@ -220,7 +225,7 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<(), String> {
     Ok(())
 }
 
-fn read(dir: &Path, a: i64, b: i64, want: &dyn Fn(&str) -> bool) -> Result<Data, String> {
+fn read(dir: &Path, a: i64, b: i64, want: &(dyn Fn(&str) -> bool + Sync)) -> Result<Data, String> {
     let d = store::load(dir, a, b, want).map_err(|e| {
         let p = dir.display();
         match e.kind() {
