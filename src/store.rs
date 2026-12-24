@@ -21,6 +21,11 @@ const MAGIC: &[u8; 8] = b"BBXSEG01";
 const MAX_FRAME: usize = 16 << 20;
 const MAX_BLOCK: usize = 256 << 20;
 const EVENT_BLOCK: usize = 256 << 10;
+/// Con el disco lleno se sacrifica lo viejo para grabar lo de ahora, pero poco a
+/// poco (otro proceso puede comerse cada hueco) y nunca las últimas horas.
+const KEEP_MS: i64 = 2 * 3_600_000;
+const MAX_DROP: u32 = 2;
+const DROP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub type Series = BTreeMap<String, Vec<(i64, i64)>>;
 
@@ -351,6 +356,27 @@ fn try_seg(dir: &Path, n: u64, t0: i64, t1: i64, want: &dyn Fn(&str) -> bool, ou
     }
 }
 
+/// Primer y último instante de un segmento.
+fn range(dir: &Path, n: u64, wal: bool) -> io::Result<Option<(i64, i64)>> {
+    match File::open(seg_path(dir, n)).and_then(|f| read_footer(&f)) {
+        Ok((f, _)) => Ok((f.t0 <= f.t1).then_some((f.t0, f.t1))),
+        Err(_) if wal => {
+            let mut d = Data::default();
+            let _ = load_wal(&wal_path(dir, n), i64::MAX, &|s| s == "tick", &mut d);
+            let ts = d.events.iter().map(|e| e.t).chain(d.series.values().flatten().map(|p| p.0));
+            Ok(ts.clone().min().zip(ts.max()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Desde dónde leer para saber cómo estaba la máquina en `t`. Incluye el segmento
+/// anterior: uno recién abierto aún no tiene medidas, y pudo dejar de grabarse antes.
+pub fn state_from(dir: &Path, t: i64) -> io::Result<i64> {
+    let last = list(dir)?.into_iter().filter_map(|(n, (_, wal))| range(dir, n, wal).ok().flatten()).filter(|r| r.0 <= t).map(|r| r.1.min(t)).max();
+    Ok(last.unwrap_or(t) - 70_000)
+}
+
 #[derive(Debug, Default)]
 pub struct Info { pub t0: Option<i64>, pub t1: Option<i64>, pub bytes: u64, pub segments: usize, pub bad: usize }
 
@@ -360,18 +386,9 @@ pub fn info(dir: &Path) -> io::Result<Info> {
         i.segments += 1;
         let p = if seg { seg_path(dir, n) } else { wal_path(dir, n) };
         i.bytes += fs::metadata(&p).map_or(0, |m| m.len());
-        let range = match File::open(seg_path(dir, n)).and_then(|f| read_footer(&f)) {
-            Ok((f, _)) if f.t0 <= f.t1 => Some((f.t0, f.t1)),
-            Err(_) if wal => {
-                let mut d = Data::default();
-                let _ = load_wal(&wal_path(dir, n), i64::MAX, &|s| s == "tick", &mut d);
-                let ts = d.events.iter().map(|e| e.t).chain(d.series.values().flatten().map(|p| p.0));
-                ts.clone().min().zip(ts.max())
-            }
-            Ok(_) => None,
-            Err(_) => { i.bad += 1; None }
-        };
-        if let Some((a, b)) = range {
+        let r = range(dir, n, wal);
+        i.bad += usize::from(r.is_err());
+        if let Ok(Some((a, b))) = r {
             i.t0 = Some(i.t0.map_or(a, |x| x.min(a)));
             i.t1 = Some(i.t1.map_or(b, |x| x.max(b)));
         }
@@ -402,6 +419,7 @@ pub struct Writer {
     next_id: u64,
     buf: Vec<u8>,
     synced: std::time::Instant,
+    dropped: Option<std::time::Instant>,
     /// Tramas perdidas por no haber manera de escribir.
     pub lost: u64,
 }
@@ -424,17 +442,13 @@ impl Writer {
         for (k, (seg, wal)) in list(dir)? {
             n = k + 1;
             if wal {
-                if seg && File::open(seg_path(dir, k)).and_then(|f| read_footer(&f)).is_ok() {
-                    fs::remove_file(wal_path(dir, k))?;
-                } else {
-                    let _ = seal(dir, k); // si falla, el WAL sigue siendo legible
-                }
+                reseal(dir, k, seg)?;
             }
         }
         let wal = new_wal(dir, n)?;
         let w = Writer {
             dir: dir.into(), _lock: lock, lim, n, wal, good: 0, opened: now, ids: HashMap::new(),
-            last: HashMap::new(), next_id: 0, buf: vec![], synced: std::time::Instant::now(), lost: 0,
+            last: HashMap::new(), next_id: 0, buf: vec![], synced: std::time::Instant::now(), dropped: None, lost: 0,
         };
         w.refill_ballast();
         Ok(w)
@@ -499,7 +513,8 @@ impl Writer {
     /// Vuelca al WAL. Devuelve `true` si toca abrir segmento nuevo.
     pub fn flush(&mut self, now: i64) -> bool {
         if !self.buf.is_empty() {
-            let mut freed = false;
+            let may_drop = self.dropped.is_none_or(|t| t.elapsed() >= DROP_EVERY);
+            let mut dropped = 0;
             loop {
                 match self.wal.write_all_at(&self.buf, self.good) {
                     Ok(()) => {
@@ -507,13 +522,19 @@ impl Writer {
                         self.buf.clear();
                         break;
                     }
-                    Err(_) if !freed || self.drop_oldest() => {
-                        if !freed {
-                            let _ = fs::remove_file(self.dir.join("ballast"));
-                            freed = true;
+                    Err(e) => {
+                        // Borrar solo sirve si lo que falta es sitio: con un disco
+                        // averiado se perdería justo lo que explica la avería.
+                        if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+                            if fs::remove_file(self.dir.join("ballast")).is_ok() {
+                                continue;
+                            }
+                            if may_drop && dropped < MAX_DROP && self.drop_oldest(now) {
+                                dropped += 1;
+                                self.dropped = Some(std::time::Instant::now());
+                                continue;
+                            }
                         }
-                    }
-                    Err(_) => {
                         let _ = self.wal.set_len(self.good); // sin tramas a medias
                         if self.buf.len() > 8 << 20 {
                             self.lost += 1;
@@ -534,18 +555,28 @@ impl Writer {
         now - self.opened >= self.lim.seg_ms || now < self.opened || self.good >= self.lim.seg_bytes
     }
 
-    fn drop_oldest(&mut self) -> bool {
+    /// Fin de un segmento. Sin índice (no se pudo cerrar), la última escritura.
+    fn end_of(&self, k: u64, seg: bool, now: i64) -> i64 {
+        let p = if seg { seg_path(&self.dir, k) } else { wal_path(&self.dir, k) };
+        let mtime = || fs::metadata(&p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_millis() as i64);
+        File::open(&p).and_then(|f| read_footer(&f)).map_or_else(|_| mtime().unwrap_or(now), |(f, _)| f.t1)
+    }
+
+    fn drop_oldest(&mut self, now: i64) -> bool {
         let Ok(l) = list(&self.dir) else { return false };
-        let Some(k) = l.keys().find(|k| **k < self.n) else { return false };
+        let Some((k, (seg, _))) = l.iter().find(|(k, _)| **k < self.n) else { return false };
+        if now - self.end_of(*k, *seg, now) < KEEP_MS {
+            return false;
+        }
         // Con una copia bastaría, pero puede haber quedado también el WAL.
         fs::remove_file(seg_path(&self.dir, *k)).is_ok() | fs::remove_file(wal_path(&self.dir, *k)).is_ok()
     }
 
     /// Cierra el segmento actual y abre otro. Si no se puede cerrar (disco lleno),
-    /// el WAL se queda como está: sigue siendo legible.
-    pub fn rotate(&mut self, now: i64) -> io::Result<()> {
+    /// el WAL se queda como está: sigue siendo legible. `false` si no se ha abierto.
+    pub fn rotate(&mut self, now: i64) -> io::Result<bool> {
         if !self.buf.is_empty() {
-            return Ok(()); // el disco no deja escribir; se reintentará
+            return Ok(false); // el disco no deja escribir; se reintentará
         }
         let wal = new_wal(&self.dir, self.n + 1)?;
         let old = self.n;
@@ -559,10 +590,15 @@ impl Writer {
         }
         self.retain(now);
         self.refill_ballast();
-        Ok(())
+        Ok(true)
     }
 
     fn retain(&self, now: i64) {
+        let Ok(l) = list(&self.dir) else { return };
+        // Lo que no se pudo cerrar en su momento: de uno en uno, para no parar la grabación.
+        if let Some((k, (seg, _))) = l.iter().find(|(k, (_, wal))| **k != self.n && *wal) {
+            let _ = reseal(&self.dir, *k, *seg);
+        }
         let Ok(l) = list(&self.dir) else { return };
         let mut files: Vec<(u64, u64, i64)> = vec![];
         for (k, (seg, _)) in l {
@@ -570,13 +606,12 @@ impl Writer {
                 continue;
             }
             let p = if seg { seg_path(&self.dir, k) } else { wal_path(&self.dir, k) };
-            let end = File::open(&p).and_then(|f| read_footer(&f)).map_or(now, |(f, _)| f.t1);
-            files.push((k, fs::metadata(&p).map_or(0, |m| m.len()), end));
+            files.push((k, fs::metadata(&p).map_or(0, |m| m.len()), self.end_of(k, seg, now)));
         }
         let mut total: u64 = files.iter().map(|f| f.1).sum();
         for (k, size, end) in files {
             if total <= self.lim.max_bytes && now - end <= self.lim.max_age_ms {
-                break;
+                continue;
             }
             let _ = fs::remove_file(seg_path(&self.dir, k));
             let _ = fs::remove_file(wal_path(&self.dir, k));
@@ -618,6 +653,17 @@ fn new_wal(dir: &Path, n: u64) -> io::Result<File> {
     Ok(f)
 }
 
+/// Termina lo que quedó a medias al cerrar un segmento.
+fn reseal(dir: &Path, n: u64, seg: bool) -> io::Result<()> {
+    if seg && File::open(seg_path(dir, n)).and_then(|f| read_footer(&f)).is_ok() {
+        return fs::remove_file(wal_path(dir, n));
+    }
+    if seal(dir, n).is_err() {
+        let _ = fs::remove_file(dir.join(format!("{n:08}.tmp"))); // el WAL sigue siendo legible
+    }
+    Ok(())
+}
+
 fn seal(dir: &Path, n: u64) -> io::Result<()> {
     let mut d = Data::default();
     load_wal(&wal_path(dir, n), i64::MAX, &|_| true, &mut d)?;
@@ -630,7 +676,6 @@ fn seal(dir: &Path, n: u64) -> io::Result<()> {
     fs::remove_file(wal_path(dir, n))
 }
 
-/// Copia a `out` los segmentos que cubren el rango, para llevárselos a otra máquina.
 /// ¿Hay ahora mismo alguien grabando aquí? Lo dice el cerrojo, que el kernel
 /// suelta aunque el grabador muera de golpe.
 pub fn recording(dir: &Path) -> bool {
@@ -638,11 +683,54 @@ pub fn recording(dir: &Path) -> bool {
     File::open(dir.join("lock")).is_ok_and(|f| unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0)
 }
 
+/// Quita lo anterior a `t0`. En su lugar deja cómo estaba la máquina en ese momento:
+/// procesos vivos, puertos y último valor de cada medida.
+fn trim(d: &mut Data, t0: i64) {
+    let live = d.series.get("tick").and_then(|s| s[..s.partition_point(|p| p.0 <= t0)].last()).is_some_and(|p| t0 - p.0 <= 70_000);
+    let state = live.then(|| {
+        let procs = crate::world::World::build(d).alive(t0).map(|l| l.p.clone()).collect();
+        let host = d.events.iter().rev().find_map(host_of).unwrap_or_default();
+        crate::model::Kind::Snapshot { procs, listeners: crate::world::listeners_at(d, t0), host }
+    });
+    let mut names: BTreeMap<u32, String> = BTreeMap::new();
+    for e in d.events.iter().take_while(|e| e.t < t0) {
+        if let crate::model::Kind::Users { names: n } = &e.k {
+            names.extend(n.iter().cloned());
+        }
+    }
+    d.events.retain(|e| e.t >= t0);
+    if !names.is_empty() {
+        d.events.insert(0, Event { t: t0, pid: 0, k: crate::model::Kind::Users { names: names.into_iter().collect() } });
+    }
+    if let Some(k) = state {
+        d.events.insert(0, Event { t: t0, pid: 0, k });
+    }
+    for s in d.series.values_mut() {
+        let i = s.partition_point(|p| p.0 < t0);
+        let before = i.checked_sub(1).map(|i| s[i].1).filter(|v| live && *v != GONE && s.get(i).is_none_or(|p| p.0 != t0));
+        s.drain(..i);
+        if let Some(v) = before {
+            s.insert(0, (t0, v));
+        }
+    }
+    d.series.retain(|_, s| !s.is_empty());
+}
+
+/// Máquina en la que se grabó, si este evento lo dice.
+pub fn host_of(e: &Event) -> Option<String> {
+    match &e.k {
+        crate::model::Kind::Start { host, .. } | crate::model::Kind::Snapshot { host, .. } if !host.is_empty() => Some(host.clone()),
+        _ => None,
+    }
+}
+
+/// Copia a `out` lo grabado en ese periodo, y nada anterior, para analizarlo en otra máquina.
 pub fn export(dir: &Path, out: &Path, t0: i64, t1: i64) -> io::Result<usize> {
     let mut d = load(dir, t0, t1, &|_| true)?;
-    if d.events.is_empty() && d.series.is_empty() {
+    if !d.events.iter().any(|e| e.t >= t0) && !d.series.values().flatten().any(|p| p.0 >= t0) {
         return Ok(0);
     }
+    trim(&mut d, t0);
     fs::DirBuilder::new().recursive(true).mode(0o700).create(out)?;
     if !list(out)?.is_empty() {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "el destino ya contiene una grabación"));
@@ -865,7 +953,81 @@ mod tests {
         let e = tmp("exp");
         assert!(export(&d, &e, 59_000, 60_000).unwrap() >= 20);
         assert!(export(&d, &e, 59_000, 60_000).is_err());
+        let x = all(&e);
+        assert!(x.events.iter().all(|e| e.t >= 59_000), "nada anterior a lo pedido");
         fs::remove_dir_all(d).unwrap();
         fs::remove_dir_all(e).unwrap();
+    }
+
+    #[test]
+    fn exportar_conserva_el_estado() {
+        let (d, o) = (tmp("estado"), tmp("estado-exp"));
+        let mut w = Writer::open(&d, lim(), 0).unwrap();
+        let p = |pid| crate::model::Proc { pid, comm: "app".into(), cmd: format!("app {pid}"), ..Default::default() };
+        w.event(&Event { t: 0, pid: 0, k: Kind::Snapshot { procs: vec![p(5), p(6)], listeners: vec![], host: "srv".into() } });
+        w.event(&Event { t: 10, pid: 0, k: Kind::Users { names: vec![(4343, "eva".into())] } });
+        w.event(&Event { t: 20, pid: 6, k: Kind::Exit { comm: "app".into(), code: 0, sig: 0, last_open: None, known: true } });
+        w.event(&Event { t: 30, pid: 0, k: Kind::Log { src: "x".into(), prio: 3, msg: "anterior".into() } });
+        w.sample(40, &[("tick".into(), 1), ("a".into(), 7)]);
+        w.sample(2000, &[("tick".into(), 1), ("a".into(), 7)]);
+        w.close(2000);
+        export(&d, &o, 1000, 3000).unwrap();
+        let x = all(&o);
+        assert!(!format!("{:?}", x.events).contains("anterior"));
+        assert_eq!((x.at("a", 1500), x.events.iter().find_map(host_of)), (Some(7), Some("srv".into())));
+        let live: Vec<u32> = crate::world::World::build(&x).alive(1500).map(|l| l.p.pid).collect();
+        assert_eq!(live, [5]);
+        // Un instante posterior a lo último grabado: se llega al último estado.
+        let at = |t| { let x = load(&d, state_from(&d, t).unwrap(), t, &|_| true).unwrap(); x.at("a", t) };
+        assert_eq!((at(5000), at(900_000)), (Some(7), Some(7)));
+        fs::remove_dir_all(d).unwrap();
+        fs::remove_dir_all(o).unwrap();
+    }
+
+    /// Un fallo al escribir no puede llevarse por delante la grabación.
+    #[test]
+    fn errores_de_escritura() {
+        let d = tmp("errores");
+        let mut w = Writer::open(&d, lim(), 0).unwrap();
+        for t in 0..8 {
+            w.event(&ev(t * 1000));
+            w.flush(t * 1000);
+            assert!(w.rotate(t * 1000).unwrap());
+        }
+        let segs = |d: &Path| list(d).unwrap().values().filter(|x| x.0).count();
+        let day = 86_400_000;
+        assert_eq!(segs(&d), 8);
+        w.wal = File::open(wal_path(&d, w.n)).unwrap(); // solo lectura: falla, pero no por espacio
+        w.event(&ev(9000));
+        w.flush(day);
+        assert_eq!(segs(&d), 8, "sin falta de sitio no se borra nada");
+        assert!(!w.rotate(day).unwrap(), "con datos pendientes no hay segmento nuevo");
+        w.wal = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        w.flush(9000);
+        assert_eq!(segs(&d), 8, "lo reciente se conserva");
+        w.flush(day);
+        assert_eq!(segs(&d), 6, "disco lleno: se sueltan los más viejos, con tope");
+        w.flush(day);
+        assert_eq!(segs(&d), 6, "y no en cada intento");
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn un_wal_sin_cerrar_no_frena_la_retencion() {
+        let d = tmp("sinsellar");
+        let now = crate::util::now_ms();
+        let mut w = Writer::open(&d, Limits { max_age_ms: 10_000, ..lim() }, now).unwrap();
+        for t in [now - 60_000, now - 50_000, now] {
+            w.event(&ev(t));
+            w.flush(t);
+            w.rotate(now - 60_000).unwrap();
+        }
+        // El más antiguo, como si no se hubiera podido cerrar (y aún no se pudiera).
+        fs::remove_file(seg_path(&d, 0)).unwrap();
+        fs::write(wal_path(&d, 0), b"").unwrap();
+        fs::create_dir(d.join("00000000.tmp")).unwrap();
+        w.retain(now);
+        assert!(!seg_path(&d, 1).exists() && seg_path(&d, 2).exists());
+        fs::remove_dir_all(d).unwrap();
     }
 }

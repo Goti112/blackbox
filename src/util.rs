@@ -231,10 +231,27 @@ pub fn user_name(uid: u32) -> String {
 /// una terminal.
 pub fn clean(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| if unsafe_char(c) { ' ' } else { c })
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+/// Controles (C0, C1) y marcas que invierten el sentido del texto.
+fn unsafe_char(c: char) -> bool { c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') }
+
+/// Como `clean`, pero respeta los saltos de línea y la sangría.
+pub fn clean_lines(s: &str) -> String {
+    s.chars().map(|c| if c != '\n' && unsafe_char(c) { ' ' } else { c }).collect()
+}
+
+/// JSON para la terminal: lo que serde deja pasar (DEL y C1) también se escapa.
+pub fn clean_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c != '\n' && unsafe_char(c) { out += &format!("\\u{:04x}", c as u32) } else { out.push(c) }
+    }
+    out
 }
 
 pub fn clip(s: &str, max: usize) -> String {
@@ -277,5 +294,8 @@ mod tests {
     fn limpieza() {
         assert_eq!(clean("a\x1b[31mb\n"), "a [31mb");
         assert_eq!(clip("áéíóú", 3), "áé…");
+        assert_eq!(clean_lines("a\n  +b\x1b]0;x\x07"), "a\n  +b ]0;x ");
+        let j = clean_json(&serde_json::to_string("a\u{9b}b\x1b").unwrap());
+        assert!(!j.chars().any(char::is_control) && serde_json::from_str::<String>(&j).unwrap() == "a\u{9b}b\x1b");
     }
 }
