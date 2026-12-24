@@ -27,7 +27,8 @@ IP=$($C inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' bd
 $D --network red --name tienda mini sh -c "n=0; while true; do if nc -w 2 $IP 5432 </dev/null; then n=0; else n=\$((n+1)); [ \$n -ge 3 ] && { echo 'sin base de datos'; exit 1; }; fi; sleep 1; done" >/dev/null; sleep 7; $C kill bd >/dev/null; sleep 16; espera tienda 'dependency_down' 'bd'
 echo "=== 5 disco"; sudo truncate -s 40M /imgd; sudo mkfs.ext4 -q -F /imgd; sudo mkdir -p /datosd; sudo mount -o loop /imgd /datosd; sudo chmod 777 /datosd
 $D --name cola -v /datosd:/d mini sh -c 'while echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >> /d/cola; do sleep 0.05; done; exit 1' >/dev/null; sleep 4
-$D --name volcado -v /datosd:/d mini sh -c 'dd if=/dev/zero of=/d/volcado bs=1M; sleep 60' >/dev/null; sleep 40; espera cola 'disk_full' 'volcado'
+# Según el kernel, dd se rinde al no caber un bloque grande: el segundo apura el resto.
+$D --name volcado -v /datosd:/d mini sh -c 'dd if=/dev/zero of=/d/volcado bs=1M; dd if=/dev/zero bs=512 >> /d/volcado; sleep 60' >/dev/null; sleep 40; espera cola 'disk_full' 'volcado'
 echo "=== 6 orden inexistente"; $D --name roto mini /bin/noexiste 2>&1 | tail -1 | cut -c1-150; sleep 4; espera roto 'file_missing' 'roto|noexiste'
 echo "=== 7 puerto"; for c in ajeno dueno; do # ajeno usa el mismo puerto, pero en su propia red: no estorba
   [ $c = dueno ] && net="--network host" || net=; $D $net --name $c mini sh -c 'while true; do nc -l -p 18080 </dev/null >/dev/null; done' >/dev/null; sleep 3; done
