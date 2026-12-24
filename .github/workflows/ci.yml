@@ -32,7 +32,7 @@ jobs:
         include:
           - { set: ajuste, n: 50, seed: 1 }
           - { set: reserva, n: 42, seed: 7 }
-          - { set: reserva2, n: 60, seed: 11 }
+          - { set: reserva2, n: 60, seed: 77 }
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
