@@ -72,7 +72,12 @@ fn is_interp(a: &str) -> bool {
 }
 
 /// Nombre que reconocería una persona: `backup.sh`, no `bash`.
+/// En un contenedor, el del contenedor: es el que se escribe en `docker logs`.
 pub fn label(p: &Proc) -> String {
+    p.unit.strip_prefix("docker:").map_or_else(|| program(p), String::from)
+}
+
+pub fn program(p: &Proc) -> String {
     // systemd no llegó a ejecutar el programa: el proceso aún es su lanzador.
     if p.cmd.contains("systemd-executor") && p.unit.ends_with(".service") {
         return unit_stem(&p.unit).to_string();
@@ -122,7 +127,9 @@ fn matches(p: &Proc, target: &str) -> u8 {
     if t.len() >= 3 && (p.comm.to_ascii_lowercase().contains(&t) || label(p).to_ascii_lowercase().contains(&t) || p.unit.to_ascii_lowercase().contains(&t)) {
         return 2;
     }
-    0
+    // Un contenedor que no llegó a arrancar solo existe en la orden que lo pidió.
+    let run = matches!(p.comm.as_str(), "docker" | "podman") && [format!("--name {t} "), format!("--name={t} "), format!("start {t} ")].iter().any(|x| format!("{} ", p.cmd.to_ascii_lowercase()).contains(x));
+    u8::from(run)
 }
 
 /// `needle` aparece en `hay` como palabra, no dentro de otra.
@@ -228,7 +235,8 @@ impl<'a> Ctx<'a> {
         let mut best = first;
         for l in &chain[1..] {
             let login_shell = SHELLS.contains(&l.p.comm.trim_start_matches('-')) && !l.p.cmd.split(' ').skip(1).any(|a| a == "-c" || !a.starts_with('-'));
-            if BOUNDARY.contains(&l.p.comm.as_str()) || login_shell || l.p.comm == "blackbox" {
+            let leaves = first.p.unit.starts_with("docker:") && l.p.unit != first.p.unit;
+            if leaves || BOUNDARY.contains(&l.p.comm.as_str()) || login_shell || l.p.comm == "blackbox" {
                 break;
             }
             // Un `sh -c` de cron no añade nada al script que lanza.
@@ -250,6 +258,8 @@ impl<'a> Ctx<'a> {
             tr!("«{cmd}» lanzado por cron (usuario {user})", "“{cmd}” started by cron (user {user})")
         } else if up(&["sshd", "sshd-session"]) {
             tr!("«{cmd}» lanzado por {user} en una sesión SSH", "“{cmd}” started by {user} over SSH")
+        } else if let Some(c) = l.p.unit.strip_prefix("docker:") {
+            tr!("«{cmd}» arranca en el contenedor {c}", "“{cmd}” starts in container {c}")
         } else if l.p.unit.ends_with(".service") {
             let u = &l.p.unit;
             tr!("«{cmd}» arranca (servicio {u})", "“{cmd}” starts (service {u})")
@@ -260,7 +270,7 @@ impl<'a> Ctx<'a> {
         let lab = label(&l.p);
         let own = |path: &str| l.p.cmd.split(' ').any(|a| a == path) || (base(path) == lab && !SHELLS.contains(&lab.as_str()));
         let ev = self.events(l.p.start - 7 * DAY, l.p.start + 1000).iter().rev().find(|e| match &e.k {
-            Kind::File { path, op, diff, .. } => *op != FileOp::Delete && (own(path)
+            Kind::File { path, op, diff, .. } => *op != FileOp::Delete && !path.contains(".wants/") && (own(path)
                 || ((path.contains("cron") || path.ends_with(".timer") || path.ends_with(".service")) && (mentions(diff, &lab) || (!l.p.unit.is_empty() && stem(path) == unit_stem(&l.p.unit))))),
             _ => false,
         });
@@ -345,7 +355,7 @@ impl<'a> Ctx<'a> {
                 continue;
             }
             let Some(l) = self.job(e.pid, e.t) else { continue };
-            let k = if l.p.unit.ends_with(".service") && !l.p.unit.starts_with("cron") { l.p.unit.clone() } else { format!("{} {}", l.p.pid, l.p.start) };
+            let k = if (l.p.unit.ends_with(".service") && !l.p.unit.starts_with("cron")) || l.p.unit.starts_with("docker:") { l.p.unit.clone() } else { format!("{} {}", l.p.pid, l.p.start) };
             let g = by.entry(k).or_insert(G { n: 0, life: l, file: String::new(), first: e.t });
             g.n += if inodes { *creates as u64 } else { *bytes };
             if !file.is_empty() {
@@ -396,7 +406,8 @@ impl<'a> Ctx<'a> {
             }
             (None, Some(e), Some(_)) => (0.92, vec![self.log_step(e)]),
             (None, Some(e), None) => (0.7, vec![self.log_step(e)]),
-            (None, None, Some(_)) => (0.42, vec![]),
+            // Un disco lleno que no consta que use no es un indicio.
+            (None, None, Some((m, _))) if own.as_ref() == Some(m) || matches!(m.as_str(), "/" | "/var" | "/tmp") => (0.42, vec![]),
             _ => return,
         };
         let quota = hit.is_some_and(|e| matches!(e.k, Kind::Err { errno: 122, .. }));
@@ -565,7 +576,8 @@ impl<'a> Ctx<'a> {
         let sn = sig_name(*sig);
         let mut steps = vec![Step { t: e.t, text: tr!("{from_comm} (pid {from}) envía {sn} a {name}", "{from_comm} (pid {from}) sends {sn} to {name}") }];
         // Un TERM de systemd obedece a una orden: buscarla.
-        if *from == 1 || from_comm == "systemd" || from_comm.starts_with("containerd") || from_comm == "dockerd" {
+        let runtime = from_comm.starts_with("containerd") || matches!(from_comm.as_str(), "dockerd" | "runc" | "crun" | "conmon" | "podman");
+        if *from == 1 || from_comm == "systemd" || runtime {
             let us = unit_stem(&l.p.unit).trim_start_matches("docker:").to_string();
             let unit_ev = self.events(e.t - 5000, t + 3000).iter().find_map(|x| match &x.k {
                 Kind::Unit { unit, detail, .. } if *unit == l.p.unit && (detail.contains("timeout") || detail.contains("watchdog")) => Some(detail.clone()),
@@ -581,7 +593,9 @@ impl<'a> Ctx<'a> {
             let order = self.w.lives.iter().filter(|x| x.p.start <= e.t + 200 && x.p.start > e.t - 95_000).filter(|x| {
                 let c = &x.p.cmd;
                 let verb = |v: &[&str]| v.iter().any(|v| mentions(c, v));
-                (matches!(x.p.comm.as_str(), "systemctl" | "service" | "docker" | "podman") && verb(&["stop", "restart", "kill", "try-restart", "isolate", "rm", "down"]) && (us.is_empty() || mentions(c, &us)))
+                (matches!(x.p.comm.as_str(), "systemctl" | "service" | "docker" | "podman") && verb(&["stop", "restart", "kill", "try-restart", "isolate", "rm", "down"]) && (us.is_empty() || mentions(c, &us) || c.split(' ').any(|a| a == us) || (runtime && (mentions(c, "compose")
+                    // Con el identificador en vez del nombre.
+                    || (x.p.start > e.t - 15_000 && c.split(' ').any(|a| a.len() >= 12 && a.bytes().all(|b| b.is_ascii_hexdigit())))))))
                     || matches!(x.p.comm.as_str(), "reboot" | "shutdown" | "poweroff" | "halt")
                     || (x.p.comm == "systemctl" && verb(&["reboot", "poweroff", "halt"]))
             }).max_by_key(|x| x.p.start);
@@ -596,6 +610,10 @@ impl<'a> Ctx<'a> {
                 out.push(Finding { cause: "killed", score: 0.95, title: tr!("lo paró {u} con «{cmd}»", "{u} stopped it with “{cmd}”"), culprit, steps });
                 return;
             }
+        }
+        if runtime {
+            out.push(Finding { cause: "killed", score: 0.7, title: tr!("Docker paró {name} con {sn}; no consta quién lo pidió", "Docker stopped {name} with {sn}; there is no record of who asked"), culprit: "docker".into(), steps });
+            return;
         }
         let sender = self.w.get_as(*from, e.t, from_comm).and_then(|l| self.job_of(l, e.t));
         let culprit = sender.map_or_else(|| from_comm.clone(), |s| label(&s.p));
@@ -682,6 +700,21 @@ impl<'a> Ctx<'a> {
             out.push(Finding { cause: "cert_expired", score: 0.9, title: tr!("certificado TLS caducado", "expired TLS certificate"), culprit: String::new(), steps: vec![self.log_step(e)] });
         }
 
+        // Docker no pudo arrancar el contenedor. No lo deja en ningún log, pero sus
+        // códigos de salida están documentados.
+        if matches!(l.p.comm.as_str(), "docker" | "podman") {
+            if matches!(l.code, 125..=127) && [" run ", " start "].iter().any(|v| l.p.cmd.contains(v)) {
+                let cmd = clip(&l.p.cmd, 100);
+                out.push(Finding { cause: match l.code { 125 => "app_error", 126 => "permissions", _ => "file_missing" }, score: if l.code == 125 { 0.66 } else { 0.9 },
+                    title: match l.code {
+                        125 => tr!("Docker rechazó la orden y el contenedor no arrancó", "Docker rejected the command and the container did not start"),
+                        126 => tr!("el contenedor no arranca: el programa que pide «{cmd}» no se puede ejecutar", "the container does not start: the program requested by “{cmd}” cannot be executed"),
+                        _ => tr!("el contenedor no arranca: su imagen no contiene el programa que pide «{cmd}»", "the container does not start: its image lacks the program requested by “{cmd}”"),
+                    }, culprit: cmd, steps: vec![] });
+            }
+            return;
+        }
+
         // systemd no pudo ejecutar el programa
         for e in logs.iter().rev() {
             let Kind::Log { msg, .. } = &e.k else { continue };
@@ -765,7 +798,20 @@ impl<'a> Ctx<'a> {
             let score = if near { if told { 0.94 } else { 0.86 } } else { 0.55 };
             // ¿Quién escuchaba ahí antes, y por qué dejó de hacerlo?
             let closed = self.events(e.t - DAY, e.t).iter().rev().find(|x| matches!(&x.k, Kind::Listen { port: p, open: false, .. } if p == port) && (local || self.w.get(x.pid, x.t).is_some()));
-            let dep = closed.filter(|_| local).and_then(|c| self.w.get(c.pid, c.t).map(|d| (c, d)));
+            let boxed = l.p.unit.starts_with("docker:");
+            // Entre contenedores no consta de quién es cada IP. Solo se señala a otro
+            // contenedor si era el único que atendía ese puerto.
+            let private = boxed && ["10.", "172.", "192.168.", "fd"].iter().any(|p| addr.starts_with(p));
+            let peers: Vec<(&Event, &Life)> = if !private { vec![] } else {
+                self.events(e.t - DAY, e.t).iter().filter(|x| matches!(&x.k, Kind::Listen { port: p, .. } if p == port))
+                    .filter_map(|x| self.w.get(x.pid, x.t).map(|d| (x, d))).filter(|(_, d)| d.p.unit.starts_with("docker:") && d.p.unit != l.p.unit).collect()
+            };
+            let only = peers.last().filter(|(_, d)| peers.iter().all(|(_, o)| o.p.unit == d.p.unit)).and_then(|(c, d)| {
+                // El proceso principal: quien escuchaba puede ser un hijo suyo.
+                let m = self.w.lives.iter().filter(|x| x.p.unit == d.p.unit && x.end.is_some_and(|z| z <= e.t) && self.w.get(x.p.ppid, x.p.start).is_none_or(|p| p.p.unit != x.p.unit)).max_by_key(|x| x.end)?;
+                Some((*c, m))
+            });
+            let dep = only.or_else(|| closed.filter(|_| local).and_then(|c| self.w.get(c.pid, c.t).map(|d| (c, d))));
             if let Some((c, d)) = dep.filter(|(_, d)| !fam.contains(&d.p.pid)) {
                 let dn = label(&d.p);
                 steps.push(Step { t: c.t, text: tr!("{dn} deja de escuchar en el puerto {port}", "{dn} stops listening on port {port}") });
@@ -794,7 +840,12 @@ impl<'a> Ctx<'a> {
         let Kind::File { path, .. } = &e.k else { return 0.0 };
         let b = base(path);
         let mut r: f32 = 0.0;
-        if l.last_open.as_ref().is_some_and(|(p, _)| p == path || (!p.starts_with('/') && base(p) == b)) {
+        // Un contenedor tiene su propio /etc: el del servidor no le afecta.
+        let boxed = l.p.unit.starts_with("docker:");
+        if path.contains(".wants/") || (boxed && (path.ends_with(".service") || b.starts_with("ld.so.") || matches!(b, "passwd" | "group" | "shadow" | "gshadow" | "hosts" | "hostname" | "resolv.conf" | "nsswitch.conf" | "host.conf" | "gai.conf" | "localtime" | "services" | "protocols"))) {
+            return 0.0;
+        }
+        if l.last_open.as_ref().is_some_and(|(p, _)| p == path || ((boxed || !p.starts_with('/')) && base(p) == b)) {
             r = 0.95;
         }
         for x in logs {
@@ -1039,7 +1090,7 @@ impl<'a> Ctx<'a> {
         let pick = deaths.into_iter().min_by_key(|l| (l.end.unwrap() - anchor).abs());
         let alive = target.and_then(|tg| self.degraded(tg, a, b, anchor));
         let reboot = self.reboots(a, b).into_iter().min_by_key(|r| (r.symptom.as_ref().map_or(0, |s| s.t) - anchor).abs());
-        if let Some(r) = reboot.filter(|r| target.is_none() || pick.is_none_or(|l| (l.end.unwrap() - r.symptom.as_ref().unwrap().t).abs() < 5000)) {
+        if let Some(r) = reboot.filter(|r| target.is_none() || pick.is_some_and(|l| (l.end.unwrap() - r.symptom.as_ref().unwrap().t).abs() < 5000)) {
             if target.is_none() || alive.is_none() {
                 return r;
             }

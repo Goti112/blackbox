@@ -72,7 +72,7 @@ impl World {
             if l.p.unit.ends_with(".service") {
                 w.units.entry(l.p.unit.clone()).or_default().push(i);
             }
-            w.kin.entry((crate::analyze::label(&l.p), l.p.unit.clone())).or_default().push(i);
+            w.kin.entry((crate::analyze::program(&l.p), l.p.unit.clone())).or_default().push(i);
         }
         w
     }
@@ -83,7 +83,7 @@ impl World {
     pub fn children(&self, pid: u32) -> impl Iterator<Item = &Life> { self.pick(self.kids.get(&pid)) }
     pub fn in_unit(&self, unit: &str) -> impl Iterator<Item = &Life> { self.pick(self.units.get(unit)) }
     pub fn same_program(&self, l: &Life) -> impl Iterator<Item = &Life> {
-        self.pick(self.kin.get(&(crate::analyze::label(&l.p), l.p.unit.clone())))
+        self.pick(self.kin.get(&(crate::analyze::program(&l.p), l.p.unit.clone())))
     }
     pub fn listened(&self, l: &Life) -> bool {
         self.listened.get(&l.p.pid).is_some_and(|v| v.iter().any(|t| *t >= l.p.start && l.end.is_none_or(|x| *t <= x + 1000)))
