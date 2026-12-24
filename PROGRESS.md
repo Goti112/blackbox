@@ -1,4 +1,8 @@
 # Progreso
-TERMINADO: sí (primera versión). Pendiente fuera del código: subirlo a GitHub.
+TERMINADO: no
 
-Ideas para después: probar con Docker real, varias máquinas, avisos.
+- [x] Primera versión completa y probada en Ubuntu (x86_64 y ARM64)
+- [ ] Docker real en la VM
+- [ ] Prueba larga de resistencia (memoria, disco, descriptores, rotación)
+- [ ] Ejecutar en local los pasos de la CI
+- [ ] Subir a GitHub: depende de que el usuario cree el repositorio
