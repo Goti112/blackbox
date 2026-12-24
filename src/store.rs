@@ -803,7 +803,7 @@ mod tests {
             for k in 0..10 {
                 pid = 1000 + (pid - 999) % 60_000;
                 w.event(&ex(t + k * 190, pid, 100 + (rng(&mut s) % 200) as u32, format!("/usr/bin/tarea --id {}", rng(&mut s) % 1000)));
-                let code = i32::from(rng(&mut s) % 50 == 0);
+                let code = i32::from(rng(&mut s).is_multiple_of(50));
                 w.event(&Event { t: t + k * 190 + 90, pid, k: Kind::Exit { comm: "tarea".into(), code, sig: 0, last_open: None, known: true } });
             }
             if i % 400 == 399 {
@@ -814,7 +814,7 @@ mod tests {
             let mut v = vec![("tick".to_string(), 2000), ("cpu.user".into(), (rng(&mut s) % 100) as i64 * 50), ("cpu.sys".into(), 200), ("mem.total".into(), 16 << 30), ("mem.avail".into(), (8 << 30) + ((rng(&mut s) % 64) as i64 * (1 << 20))), ("fs./.total".into(), 100 << 30), ("fs./.avail".into(), (50i64 << 30) - i * 4096)];
             for p in 100..300 {
                 v.push((format!("p.{p}.rss"), (50 << 20) + ((rng(&mut s) % 4) as i64) * 262_144));
-                v.push((format!("p.{p}.cpu"), if rng(&mut s) % 10 == 0 { 50 } else { 0 }));
+                v.push((format!("p.{p}.cpu"), if rng(&mut s).is_multiple_of(10) { 50 } else { 0 }));
             }
             w.sample(t, &v);
             if w.flush(t) {

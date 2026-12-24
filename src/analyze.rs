@@ -1157,7 +1157,7 @@ impl<'a> Ctx<'a> {
 
     fn reboot(&self, before: &[Event], since: i64, last: i64, up: i64) -> Report {
         let clean = before.iter().rev().take(200).any(|e| matches!(e.k, Kind::Stop) && e.t > since && last - e.t < 10_000);
-        let order = self.w.lives.iter().filter(|l| l.p.start > since.max(last - 3 * MIN) && l.p.start <= last + 1000).filter(|l| matches!(l.p.comm.as_str(), "reboot" | "shutdown" | "poweroff" | "halt") || (l.p.comm == "systemctl" && ["reboot", "poweroff", "halt", "kexec"].iter().any(|v| mentions(&l.p.cmd, v)))).next_back();
+        let order = self.w.lives.iter().filter(|l| l.p.start > since.max(last - 3 * MIN) && l.p.start <= last + 1000).rfind(|l| matches!(l.p.comm.as_str(), "reboot" | "shutdown" | "poweroff" | "halt") || (l.p.comm == "systemctl" && ["reboot", "poweroff", "halt", "kexec"].iter().any(|v| mentions(&l.p.cmd, v))));
         let panic = before.iter().rev().take_while(|e| last - e.t < 5 * MIN).find(|e| matches!(&e.k, Kind::Log { src, msg, .. } if src == "kernel" && ["panic", "BUG:", "Oops", "hung task", "Machine check", "thermal", "watchdog: "].iter().any(|w| msg.contains(w))));
         let d = fmt_dur(up - last);
         let mut rep = Report {
