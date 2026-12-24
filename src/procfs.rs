@@ -14,7 +14,7 @@ fn hz() -> i64 {
 fn boot_ms() -> i64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
-    crate::util::now_ms() - (ts.tv_sec as i64 * 1000 + ts.tv_nsec as i64 / 1_000_000)
+    crate::util::now_ms() - (ts.tv_sec * 1000 + ts.tv_nsec / 1_000_000)
 }
 
 pub struct Stat { pub comm: String, pub ppid: u32, pub ticks: i64, pub threads: i64, pub start: i64, pub rss_kb: i64, pub kthread: bool }

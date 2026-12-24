@@ -1,0 +1,36 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  pruebas:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - run: cargo clippy --release --all-targets --locked
+      - run: cargo build --release --locked
+      # Con root se prueban también fanotify y el proc connector.
+      - run: sudo env "PATH=$PATH" "HOME=$HOME" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" cargo test --locked
+      - run: sudo bench/secretos.sh
+      - run: sudo python3 bench/run.py --n 50
+  binarios:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal -t ${{ matrix.arch }}-unknown-linux-musl && rustup default stable
+      - run: cargo build --release --locked --target ${{ matrix.arch }}-unknown-linux-musl
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+      - run: cp target/${{ matrix.arch }}-unknown-linux-musl/release/blackbox blackbox-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blackbox-${{ matrix.arch }}
+          path: blackbox-${{ matrix.arch }}
