@@ -5,7 +5,7 @@ en el README; lo que se corrija después ya cuenta como ajuste.
 """
 import os, signal, time
 from pathlib import Path
-from run import PY, STEADY, expect
+from run import PY, STEADY, expect, no_swap
 
 
 def disk_python_job(e):
@@ -167,6 +167,7 @@ def oom_neighbour(e):
     cg.mkdir()
     lim = cg / ("memory.limit_in_bytes" if v1.exists() else "memory.max")
     lim.write_text(str(160 << 20))
+    no_swap(cg)
     other = e.word()
     run = f"echo $$ > {cg}/cgroup.procs; "
     p = e.start("/bin/bash", "-c", f"{run} echo 900 > /proc/self/oom_score_adj; exec {e.app('l = bytearray(b"x" * (30 << 20))' + STEADY)}")

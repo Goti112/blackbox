@@ -131,6 +131,12 @@ def cfg(p): return dict(l.strip().split("=", 1) for l in open(p) if "=" in l)
             (BASE / f"img{self.id}").unlink(missing_ok=True)
 
 
+def no_swap(cg):
+    """Sin esto, llegar al límite de memoria tarda minutos: antes se llena el swap."""
+    if (cg / "memory.swap.max").exists():
+        (cg / "memory.swap.max").write_text("0")
+
+
 def expect(target, t, causes, culprit=None):
     return dict(target=target, t=t, causes=[causes] if isinstance(causes, str) else causes, culprit=culprit)
 
@@ -372,8 +378,7 @@ def oom_cgroup(e):
     cg.mkdir()
     lim = cg / ("memory.limit_in_bytes" if (cg / "memory.limit_in_bytes").exists() else "memory.max")
     lim.write_text(str(120 << 20))
-    if (cg / "memory.swap.max").exists():
-        (cg / "memory.swap.max").write_text("0")  # si no, tarda minutos en llenar el swap
+    no_swap(cg)
     app = e.app("l = []\nwhile True: l.append(bytearray(b'x' * (4 << 20))); time.sleep(0.05)")
     p = e.start("/bin/bash", "-c", f"echo $$ > {cg}/cgroup.procs; exec {app}")
     return expect(e.name, e.wait_end(p), "oom", e.name)
@@ -512,7 +517,17 @@ def main():
     rec = BASE / "rec"
     log = open(BASE / "recorder.log", "w")
     bb = subprocess.Popen([a.bin, "--dir", str(rec), "record", "--interval", "1000", "--log", f"{BASE}/logs/*.log", *(["--no-ebpf"] if a.no_ebpf else [])], stderr=log)
-    time.sleep(1.5)
+    # Romper cosas antes de que empiece a grabar no mide nada. Está listo cuando
+    # consta la primera muestra.
+    began = time.time()
+    while True:
+        r = subprocess.run([a.bin, "--dir", str(rec), "at", "-0s", "--json"], capture_output=True, text=True)
+        if r.returncode == 0 and json.loads(r.stdout)["sampled"]:
+            break
+        if bb.poll() is not None or time.time() - began > 60:
+            sys.exit("el grabador no arranca:\n" + (BASE / "recorder.log").read_text())
+        time.sleep(0.2)
+    print(f"Grabador listo en {time.time() - began:.1f} s")
     rng = random.Random(a.seed)
     stop = threading.Event()
     noise = threading.Thread(target=decoys, args=(random.Random(a.seed + 1), stop))

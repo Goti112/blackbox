@@ -5,7 +5,7 @@ El resultado de la PRIMERA ejecución es el que se publica en el README.
 """
 import os, signal, time
 from pathlib import Path
-from run import PY, STEADY, expect
+from run import PY, STEADY, expect, no_swap
 
 
 def bash_daemon_missing_env(e):
@@ -105,6 +105,7 @@ def dependency_oom(e):
     cg = (v1 if v1.exists() else v1.parent) / f"bbx{e.id}"
     cg.mkdir()
     (cg / ("memory.limit_in_bytes" if v1.exists() else "memory.max")).write_text(str(100 << 20))
+    no_swap(cg)
     srv = e.app(f"""
 s = socket.create_server(('127.0.0.1', {port})); s.settimeout(0.05); l = []
 while True:
