@@ -178,10 +178,9 @@ fn overview(d: &Data, a: i64, b: i64, n: i64) -> Value {
     let s = |k: &str| d.series.get(k).map_or(&empty[..], Vec::as_slice);
     // Invertida: el mínimo libre es el máximo usado.
     let used = |total: &str, avail: &str, i: i64| -> Option<f64> {
-        let neg: Vec<(i64, i64)>;
         let sl = s(avail);
         let (x, y) = (sl.partition_point(|p| p.0 < edge(i)), sl.partition_point(|p| p.0 < edge(i + 1)));
-        neg = sl[x.saturating_sub(1)..y].to_vec();
+        let neg = sl[x.saturating_sub(1)..y].to_vec();
         let free = neg.iter().map(|p| p.1).filter(|v| *v != GONE).min()? as f64;
         let t = bucket(s(total), i)?.max(1) as f64;
         Some(100.0 * (1.0 - free / t))
@@ -208,7 +207,7 @@ fn around(d: &Data, t: i64) -> Value { rows(d, t - 60_000, t + 30_000, 300) }
 
 fn rows(d: &Data, a: i64, b: i64, max: usize) -> Value {
     let w = World::build(d);
-    let v: Vec<Value> = d.events.iter().filter(|e| e.t >= a && e.t <= b && !matches!(e.k, Kind::Snapshot { .. }) && !crate::cli::boring(e, &w))
+    let v: Vec<Value> = d.events.iter().filter(|e| e.t >= a && e.t <= b && !matches!(e.k, Kind::Snapshot { .. } | Kind::Users { .. }) && !crate::cli::boring(e, &w))
         .map(|e| json!({"t": e.t, "k": serde_json::to_value(&e.k).ok().and_then(|v| v["k"].as_str().map(String::from)), "text": clip(&crate::cli::describe(e, &w), 300)})).collect();
     let skip = v.len().saturating_sub(max);
     Value::Array(v.into_iter().skip(skip).collect())

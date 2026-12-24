@@ -321,6 +321,11 @@ pub fn load(dir: &Path, t0: i64, t1: i64, want: &(dyn Fn(&str) -> bool + Sync)) 
             s.sort_by_key(|p| p.0);
         }
     }
+    for e in &out.events {
+        if let crate::model::Kind::Users { names } = &e.k {
+            crate::util::learn_users(names);
+        }
+    }
     // Al volver a arrancar no vale lo último que se vio antes: ese disco puede ya
     // no estar montado y ese PID ser otro.
     for t in out.events.iter().filter(|e| matches!(e.k, crate::model::Kind::Start { .. })).map(|e| e.t) {
@@ -825,10 +830,12 @@ mod tests {
         for (t, k) in [(1000, "fs./datos.avail"), (9000, "cpu.user")] {
             let mut w = Writer::open(&d, Limits { ballast: 0, ..Default::default() }, t).unwrap();
             w.event(&Event { t, pid: 1, k: Kind::Start { boot: "b".into(), host: "h".into(), ebpf: true, kernel: "6".into(), version: "0".into() } });
+            w.event(&Event { t, pid: 0, k: Kind::Users { names: vec![(4242, "ana".into())] } });
             w.sample(t + 10, &[(k.to_string(), 5)]);
             w.close(t + 20);
         }
         let x = load(&d, 0, 20_000, &|_| true).unwrap();
+        assert_eq!((x.corrupt, crate::util::user_name(4242).as_str()), (0, "ana"));
         assert_eq!((x.at("fs./datos.avail", 2000), x.at("fs./datos.avail", 9500), x.at("cpu.user", 9500)), (Some(5), None, Some(5)));
         fs::remove_dir_all(d).unwrap();
     }

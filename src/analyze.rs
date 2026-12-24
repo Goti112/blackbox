@@ -453,8 +453,15 @@ impl<'a> Ctx<'a> {
         };
         let cgroup = around.iter().any(|e| matches!(&e.k, Kind::Log { src, msg, .. } if src == "kernel" && (msg.contains("CONSTRAINT_MEMCG") || msg.contains("Memory cgroup out of memory"))));
         let victim = self.w.get(oom_target(oom), oom.t).unwrap_or(l);
+        // El kernel dice en su log cuánto ocupaba: más fiable que la última muestra.
+        let told = around.iter().find_map(|e| match &e.k {
+            Kind::Log { src, msg, .. } if src == "kernel" && msg.contains(&format!("Killed process {} ", victim.p.pid)) =>
+                msg.split_once("anon-rss:")?.1.split_once("kB")?.0.parse::<i64>().ok().map(|k| k << 10),
+            _ => None,
+        });
+        let vrss = told.unwrap_or(0).max(self.rss(victim.p.pid, oom.t));
         let mut steps = vec![Step { t: oom.t, text: {
-            let (v, r) = (label(&victim.p), fmt_bytes(self.rss(victim.p.pid, oom.t)));
+            let (v, r) = (label(&victim.p), if vrss > 0 { fmt_bytes(vrss) } else { "?".into() });
             if cgroup { tr!("el kernel mata a {v} ({r}) por superar el límite de memoria de su cgroup", "the kernel kills {v} ({r}) for exceeding its cgroup memory limit") }
             else { tr!("el kernel mata a {v} ({r}) porque no queda memoria", "the kernel kills {v} ({r}) because memory ran out") }
         } }];
@@ -464,7 +471,7 @@ impl<'a> Ctx<'a> {
         let by = around.iter().find_map(|e| match &e.k { Kind::Oom { by, .. } if e.pid == victim.p.pid => Some(*by), _ => None }).unwrap_or(0);
         let inside = |x: &Life| x.p.pid == victim.p.pid || x.p.pid == by || (!victim.p.unit.is_empty() && x.p.unit == victim.p.unit);
         let mut use_by: Vec<(i64, i64, &Life)> = self.w.alive(oom.t - 1).filter(|x| !cgroup || inside(x)).map(|x| {
-            let now = self.rss(x.p.pid, oom.t);
+            let now = if x.p.pid == victim.p.pid { vrss } else { self.rss(x.p.pid, oom.t) };
             let before = [10 * MIN, 2 * MIN].iter().map(|d| if x.p.start > oom.t - d { 0 } else { self.rss(x.p.pid, oom.t - d) }).min().unwrap_or(0);
             (now - before, now, x)
         }).collect();
@@ -477,6 +484,11 @@ impl<'a> Ctx<'a> {
         }
         let top = use_by.first().map(|x| x.2).unwrap_or(victim);
         let top = groups.iter().max_by_key(|g| g.1.0).and_then(|(n, _)| use_by.iter().find(|x| label(&x.2.p) == *n)).map_or(top, |x| x.2);
+        // Sin medidas de quien creció, el que más «crece» es cualquiera: no se culpa
+        // a nadie que no pese de verdad en la máquina.
+        let grown = groups.get(&label(&top.p)).map_or(0, |g| g.0);
+        let clear = cgroup || self.d.at("mem.total", oom.t).is_none_or(|m| grown >= m / 10);
+        let top = if clear { top } else { victim };
         let (name, vname) = (label(&top.p), label(&victim.p));
         let (sum, count) = groups.get(&name).copied().unwrap_or_default();
         if count > 1 {
@@ -490,8 +502,10 @@ impl<'a> Ctx<'a> {
         }
         out.push(Finding {
             cause: "oom",
-            score: 0.97,
-            title: if name == vname {
+            score: if clear { 0.97 } else { 0.75 },
+            title: if !clear {
+                tr!("se agotó la memoria y el kernel mató a {vname}; no sé quién la consumió", "memory ran out and the kernel killed {vname}; I do not know who used it")
+            } else if name == vname {
                 if cgroup { tr!("{name} superó su límite de memoria y el kernel lo mató", "{name} exceeded its memory limit and the kernel killed it") }
                 else { tr!("{name} agotó la memoria y el kernel lo mató", "{name} exhausted memory and the kernel killed it") }
             } else { tr!("{name} agotó la memoria; el kernel mató a {vname}, que no era el culpable", "{name} exhausted memory; the kernel killed {vname}, which was not to blame") },
@@ -531,6 +545,9 @@ impl<'a> Ctx<'a> {
         }
         let ev = self.events(t - 95_000, t + 200).iter().rev().filter(|e| e.pid == l.p.pid || (fam.contains(&e.pid) && self.w.get(l.p.ppid, t).is_some_and(|p| p.p.pid == e.pid)))
             .find(|e| matches!(&e.k, Kind::Signal { sig, kernel: false, from, .. } if !fam.contains(from) && (*sig == l.sig || (l.sig == 0 && matches!(sig, 1 | 2 | 15) && (l.code == 128 + sig || l.code == 0 || t - e.t < 10_000)))));
+        if self.oomed(l) {
+            return; // la señal va a nombre de quien pidió memoria en ese instante
+        }
         let Some(mut e) = ev else {
             if l.known && matches!(l.sig, 9 | 15) && !self.oomed(l) {
                 let sn = sig_name(l.sig);
@@ -1140,7 +1157,7 @@ impl<'a> Ctx<'a> {
 
     fn reboot(&self, before: &[Event], since: i64, last: i64, up: i64) -> Report {
         let clean = before.iter().rev().take(200).any(|e| matches!(e.k, Kind::Stop) && e.t > since && last - e.t < 10_000);
-        let order = self.w.lives.iter().filter(|l| l.p.start > since.max(last - 3 * MIN) && l.p.start <= last + 1000).filter(|l| matches!(l.p.comm.as_str(), "reboot" | "shutdown" | "poweroff" | "halt") || (l.p.comm == "systemctl" && ["reboot", "poweroff", "halt", "kexec"].iter().any(|v| mentions(&l.p.cmd, v)))).last();
+        let order = self.w.lives.iter().filter(|l| l.p.start > since.max(last - 3 * MIN) && l.p.start <= last + 1000).filter(|l| matches!(l.p.comm.as_str(), "reboot" | "shutdown" | "poweroff" | "halt") || (l.p.comm == "systemctl" && ["reboot", "poweroff", "halt", "kexec"].iter().any(|v| mentions(&l.p.cmd, v)))).next_back();
         let panic = before.iter().rev().take_while(|e| last - e.t < 5 * MIN).find(|e| matches!(&e.k, Kind::Log { src, msg, .. } if src == "kernel" && ["panic", "BUG:", "Oops", "hung task", "Machine check", "thermal", "watchdog: "].iter().any(|w| msg.contains(w))));
         let d = fmt_dur(up - last);
         let mut rep = Report {

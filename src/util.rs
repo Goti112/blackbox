@@ -205,23 +205,26 @@ pub fn sig_name(s: i32) -> String {
     format!("SIG{n}")
 }
 
+static USERS: std::sync::RwLock<std::collections::BTreeMap<u32, String>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Usuarios de la máquina grabada. Nunca se consultan los de esta: el mismo UID
+/// puede ser aquí otra persona.
+pub fn learn_users(m: &[(u32, String)]) {
+    USERS.write().unwrap_or_else(|e| e.into_inner()).extend(m.iter().cloned());
+}
+
+pub fn local_users() -> Vec<(u32, String)> {
+    let s = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    s.lines().rev().filter_map(|l| {
+        let mut f = l.split(':');
+        let name = clean(f.next()?);
+        Some((f.nth(1)?.parse().ok()?, name))
+    }).collect()
+}
+
 pub fn user_name(uid: u32) -> String {
-    static USERS: OnceLock<std::collections::HashMap<u32, String>> = OnceLock::new();
-    USERS
-        .get_or_init(|| {
-            std::fs::read_to_string("/etc/passwd")
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|l| {
-                    let mut f = l.split(':');
-                    let name = f.next()?;
-                    Some((f.nth(1)?.parse().ok()?, name.to_string()))
-                })
-                .collect()
-        })
-        .get(&uid)
-        .cloned()
-        .unwrap_or_else(|| format!("uid {uid}"))
+    let known = USERS.read().unwrap_or_else(|e| e.into_inner()).get(&uid).cloned();
+    known.unwrap_or_else(|| if uid == 0 { "root".into() } else { format!("uid {uid}") })
 }
 
 /// Quita secuencias de control: lo grabado puede venir de cualquiera y acaba en
