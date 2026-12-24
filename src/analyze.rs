@@ -739,7 +739,7 @@ impl<'a> Ctx<'a> {
         }
 
         // El propio lanzador del contenedor, que no encontró qué ejecutar dentro.
-        if l.p.unit.starts_with("docker:") && l.code != 0 && (l.p.cmd.starts_with("runc init") || l.p.cmd.contains("/exe init") || l.p.comm.starts_with("runc")) {
+        if l.p.unit.starts_with("docker:") && l.code != 0 && (l.p.cmd.starts_with("runc init") || l.p.cmd.contains("/exe init") || l.p.comm.starts_with("runc") || l.p.comm == "crun") {
             let name = label(&l.p);
             // Lo que ese lanzador no pudo abrir engaña. El código con que acaba la
             // orden que creó el contenedor, no.
@@ -1415,6 +1415,18 @@ mod tests {
         let u = |unit: &str| Event { t: 50_000, pid: 0, k: Kind::Unit { unit: unit.into(), state: "failed".into(), detail: "exit-code".into() } };
         for (unit, tg) in [("php8.2-fpm.service", "php8.2-fpm"), ("php8.2-fpm.service", "PHP8.2-fpm.service"), ("datos.mount", "datos")] {
             assert!(run(vec![ex(1000, 10, 1, "/usr/bin/otro"), u(unit)], tg).symptom.is_some(), "{unit}");
+        }
+    }
+
+    /// El lanzador muere ya dentro del contenedor: runc en Docker, crun en Podman.
+    #[test]
+    fn contenedor_sin_su_programa() {
+        for (cli, launcher) in [("docker", "runc init"), ("podman", "/usr/bin/crun --systemd-cgroup create")] {
+            let mut v = vec![ex(1000, 10, 1, &format!("{cli} run -d --name roto mini /bin/noexiste"))];
+            v.extend(in_unit(vec![ex(1100, 11, 1, launcher)], "docker:roto"));
+            v.extend([exit(1101, 11, 1, 0), exit(1150, 10, 127, 0)]);
+            let b = run(v, "roto").best.unwrap();
+            assert_eq!((b.cause, b.culprit.as_str()), ("file_missing", "roto"), "{cli}");
         }
     }
 
