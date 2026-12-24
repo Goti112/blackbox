@@ -1,7 +1,7 @@
 //! Tapa secretos antes de grabarlos: lo que no se guarda no se puede filtrar.
 //! Es una red de seguridad por nombres conocidos, no una garantía.
 
-const WORDS: [&str; 11] = ["passw", "passphrase", "secret", "token", "apikey", "api_key", "api-key", "credential", "private_key", "private-key", "authorization"];
+const WORDS: [&str; 17] = ["requirepass", "masterauth", "psk", "_pass", "_pwd", "_key", "passw", "passphrase", "secret", "token", "apikey", "api_key", "api-key", "credential", "private_key", "private-key", "authorization"];
 
 fn sensitive(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
@@ -46,12 +46,86 @@ pub fn args(a: &[String]) -> String {
             out.push(url_creds(x));
         }
     }
+    short_flags(&mut out);
     crate::util::clean(&out.join(" "))
+}
+
+/// Claves que ciertos programas aceptan en opciones cortas: `mysql -pX`,
+/// `redis-cli -a X`, `curl -u usuario:X`.
+fn short_flags(words: &mut [String]) {
+    let (mut prog, mut prev) = (String::new(), String::new());
+    for w in words {
+        let b = w.rsplit('/').next().unwrap_or("").trim_start_matches(['"', '\'', '(']).to_string();
+        let cur = w.clone();
+        let mysql = prog.starts_with("mysql") || prog.starts_with("mariadb");
+        if (mysql || prog == "sshpass") && w.starts_with("-p") && !w.starts_with("--") && w.len() > 2 {
+            *w = "-p***".into();
+        } else if (prog == "sshpass" && prev == "-p") || (prog == "redis-cli" && prev == "-a") {
+            *w = "***".into();
+        } else if matches!(prog.as_str(), "curl" | "wget") {
+            let glued = w.starts_with("-u") && w.len() > 2;
+            if matches!(prev.as_str(), "-u" | "--user" | "-U" | "--proxy-user") || glued || w.starts_with("--user=") {
+                if let Some(i) = w.find(':') {
+                    *w = format!("{}:***", &w[..i]);
+                }
+            }
+        }
+        if ["mysql", "mariadb"].iter().any(|x| b.starts_with(x)) || matches!(b.as_str(), "sshpass" | "redis-cli" | "curl" | "wget") {
+            prog = b;
+        }
+        prev = cur;
+    }
+}
+
+/// ¿Archivo hecho para guardar secretos? De esos nunca se graba el contenido.
+pub fn private_file(p: &std::path::Path) -> bool {
+    let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    n.starts_with(".env") || n.starts_with("id_") || n.contains("shadow") || n.contains("htpasswd") || n.contains("secret") || n.contains("credential") || n.contains("passw") && n != "passwd"
+        || [".env", ".key", ".pem", ".p12", ".pfx", ".jks", ".kdbx", ".keytab", ".ovpn", ".nmconnection"].iter().any(|e| n.ends_with(e))
+        || matches!(n.as_str(), ".pgpass" | ".netrc" | ".my.cnf" | "debian.cnf" | "opasswd" | "chap-secrets" | "krb5.keytab")
+}
+
+/// Un archivo de configuración entero, línea a línea: hay secretos que ocupan
+/// varias líneas o van separados solo por un espacio.
+pub fn text(s: &str) -> Vec<String> {
+    let mut key = false;
+    let mut under: Option<usize> = None; // sangría de una clave YAML sin valor
+    s.lines().map(|l| {
+        let indent = l.len() - l.trim_start().len();
+        if l.contains("-----BEGIN") && l.contains("PRIVATE KEY") {
+            key = !l.contains("-----END");
+            return "***".to_string();
+        }
+        if key {
+            key = !l.contains("-----END");
+            return "***".to_string();
+        }
+        if let Some(n) = under {
+            if l.trim().is_empty() || indent > n || (indent == n && l.trim_start().starts_with("- ")) {
+                return format!("{}***", &l[..indent]);
+            }
+            under = None;
+        }
+        let r = line(l);
+        let t = l.trim();
+        if let Some(k) = t.strip_suffix(':').or_else(|| t.strip_suffix(['|', '>']).and_then(|x| x.trim_end().strip_suffix(':'))) {
+            if sensitive(k) {
+                under = Some(indent);
+            }
+        }
+        let mut w = t.split_whitespace();
+        match (w.next(), w.next(), w.next()) {
+            (Some(k), Some(_), None) if r == l && sensitive(k) && !k.starts_with(['#', '<', '/']) => format!("{}{k} ***", &l[..indent]),
+            _ => r,
+        }
+    }).collect()
 }
 
 /// Una línea de log, de configuración o de shell.
 pub fn line(s: &str) -> String {
-    let s = url_creds(s);
+    let mut words: Vec<String> = s.split(' ').map(String::from).collect();
+    short_flags(&mut words);
+    let s = url_creds(&words.join(" "));
     let l = s.to_ascii_lowercase();
     if l.len() != s.len() {
         return s;
@@ -92,5 +166,17 @@ mod tests {
         assert_eq!(line("curl http://a:x1@b y http://c/d"), "curl http://a:***@b y http://c/d");
         assert_eq!(line("Failed password for root"), "Failed password for root");
         assert_eq!(line("listen 80;"), "listen 80;");
+        assert_eq!(a("mysql|-uroot|-px1|db"), "mysql -uroot -p*** db");
+        assert_eq!(a("/usr/bin/curl|-u|root:x1|http://h"), "/usr/bin/curl -u root:*** http://h");
+        assert_eq!(a("redis-cli|-a|x1|ping"), "redis-cli -a *** ping");
+        assert_eq!(a("sh|-c|mysqldump -px1 db > /d"), "sh -c mysqldump -p*** db > /d");
+        assert_eq!(a("ps|-p|12"), "ps -p 12");
+        assert_eq!(a("mkdir|-p|/a"), "mkdir -p /a");
+        assert_eq!(line("STRIPE_KEY=x1"), "STRIPE_KEY= ***");
+        assert_eq!(text("a: 1\npassword:\n  x1\nb: 2"), ["a: 1", "password:", "  ***", "b: 2"]);
+        assert_eq!(text("requirepass x1\nport 6379"), ["requirepass ***", "port 6379"]);
+        assert_eq!(text("k\n-----BEGIN RSA PRIVATE KEY-----\nx1\n-----END RSA PRIVATE KEY-----\nz"), ["k", "***", "***", "***", "z"]);
+        let f = |n: &str| private_file(std::path::Path::new(n));
+        assert!(f("/srv/.env") && f("/etc/ssl/a.key") && f("/etc/shadow-") && !f("/etc/passwd") && !f("/etc/nginx/nginx.conf"));
     }
 }
