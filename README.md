@@ -82,7 +82,7 @@ Medido en una máquina virtual de 4 núcleos:
 - **Secretos.** Tapa contraseñas y claves por el nombre, y no guarda el contenido de archivos privados (`.env`, `*.key`, los que no son legibles por todos). Es una red de seguridad, no una garantía: revisa un informe antes de compartirlo (se crea legible solo para su dueño). `bench/secretos.sh` lo comprueba.
 - **Sin eBPF** (kernel sin BTF o contenedor sin permisos) usa el proc connector y `/proc`: ve quién muere, pero no quién envió la señal ni qué llamada falló.
 - **Una sola máquina.** Si la causa está en otro servidor, solo verás que no se pudo conectar.
-- **Contenedores.** Probado con Docker 29 y con Podman 4.9, con root y sin root, en seis averías distintas (`bench/docker.sh`); no con Kubernetes. Cuando un contenedor pierde a otro, solo lo nombra si era el único que atendía ese puerto.
+- **Contenedores.** La CI provoca siete averías distintas con Docker y con Podman (`bench/docker.sh`), con root. Podman sin root se probó en una versión anterior; Kubernetes, nunca. Cuando un contenedor pierde a otro, solo lo nombra si era el único que atendía ese puerto.
 - La lógica interna de un programa no se ve: si falla por un bug propio, enseña su último error con confianza baja.
 - Un corte de luz, un reset y un kernel colgado se ven igual.
 
