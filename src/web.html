@@ -90,8 +90,8 @@ td code{font:12px var(--mono);color:var(--ink2);overflow-wrap:anywhere}
 <script nonce="__NONCE__">
 "use strict";
 const DATA=/*__DATA__*/null;
-const ES={ask:"Servicio, programa o PID",go:"¿Por qué falló?",hint:"Arrastra para rebobinar · Mayús + arrastrar para ampliar · flechas para afinar",inc:"Averías",why:"Qué pasó",ev:"Alrededor de ese instante",st:"La máquina en ese instante",noinc:"Ninguna avería en este periodo.",pick:"Elige una avería de la lista o escribe qué falló.",unk:"Causa desconocida",high:"✓ confianza alta",medium:"~ confianza media",low:"? solo una hipótesis",none:"? sin causa clara",also:"También es posible:",then:"En ese momento: ",proc:"Proceso",user:"Usuario",mem:"Memoria",total:"procesos en total",cpu:"CPU",memory:"Memoria",disk:"Disco más lleno",write:"Escritura en disco",net:"Red",chg:"Cambios",all:"Todo",norec:"No se grababa en ese momento.",play:"Reproducir",pause:"Pausa",back:"Periodo anterior",fwd:"Periodo siguiente",noev:"Nada destacable en ese minuto.",ports:"Puertos en escucha: ",fail:"No se pudo consultar: ",n:"averías",changes:"cambios de archivos",snap:"informe guardado",max:"máx"};
-const EN={ask:"Service, program or PID",go:"Why did it fail?",hint:"Drag to rewind · Shift + drag to zoom · arrow keys for fine steps",inc:"Failures",why:"What happened",ev:"Around that moment",st:"The machine at that moment",noinc:"No failures in this period.",pick:"Pick a failure from the list or type what failed.",unk:"Unknown cause",high:"✓ high confidence",medium:"~ medium confidence",low:"? just a hypothesis",none:"? no clear cause",also:"Also possible:",then:"At that moment: ",proc:"Process",user:"User",mem:"Memory",total:"processes in total",cpu:"CPU",memory:"Memory",disk:"Fullest disk",write:"Disk writes",net:"Network",chg:"Changes",all:"All",norec:"Nothing was being recorded then.",play:"Play",pause:"Pause",back:"Previous period",fwd:"Next period",noev:"Nothing notable in that minute.",ports:"Listening ports: ",fail:"Request failed: ",n:"failures",changes:"file changes",snap:"saved report",max:"max"};
+const ES={ask:"Servicio, programa o PID",go:"¿Por qué falló?",hint:"Arrastra para rebobinar · Mayús + arrastrar para ampliar · flechas para afinar",inc:"Averías",why:"Qué pasó",ev:"Alrededor de ese instante",st:"La máquina en ese instante",noinc:"Ninguna avería en este periodo.",pick:"Elige una avería de la lista o escribe qué falló.",unk:"Causa desconocida",high:"✓ confianza alta",medium:"~ confianza media",low:"? solo una hipótesis",none:"? sin causa clara",also:"También es posible:",then:"En ese momento: ",proc:"Proceso",user:"Usuario",mem:"Memoria",total:"procesos en total",cpu:"CPU",memory:"Memoria",disk:"Disco más lleno",write:"Escritura en disco",net:"Red",chg:"Cambios",all:"Todo",norec:"No se grababa en ese momento.",play:"Reproducir",pause:"Pausa",back:"Periodo anterior",fwd:"Periodo siguiente",noev:"Nada destacable en ese minuto.",ports:"Puertos en escucha: ",fail:"No se pudo consultar: ",n:"averías",changes:"cambios de archivos",snap:"informe guardado",max:"máx",nohit:"«{}» no está en la lista de averías de este informe."};
+const EN={ask:"Service, program or PID",go:"Why did it fail?",hint:"Drag to rewind · Shift + drag to zoom · arrow keys for fine steps",inc:"Failures",why:"What happened",ev:"Around that moment",st:"The machine at that moment",noinc:"No failures in this period.",pick:"Pick a failure from the list or type what failed.",unk:"Unknown cause",high:"✓ high confidence",medium:"~ medium confidence",low:"? just a hypothesis",none:"? no clear cause",also:"Also possible:",then:"At that moment: ",proc:"Process",user:"User",mem:"Memory",total:"processes in total",cpu:"CPU",memory:"Memory",disk:"Fullest disk",write:"Disk writes",net:"Network",chg:"Changes",all:"All",norec:"Nothing was being recorded then.",play:"Play",pause:"Pause",back:"Previous period",fwd:"Next period",noev:"Nothing notable in that minute.",ports:"Listening ports: ",fail:"Request failed: ",n:"failures",changes:"file changes",snap:"saved report",max:"max",nohit:"“{}” is not in the list of failures of this report."};
 let L=ES;
 const $=i=>document.getElementById(i);
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
@@ -105,11 +105,19 @@ const when=(t,ref)=>(day(t)===day(ref)?"":day(t)+" ")+clock(t);
 const bytes=b=>{const u=["B","KB","MB","GB","TB"];let i=0;b=b||0;while(Math.abs(b)>=1024&&i<4){b/=1024;i++}return(i&&Math.abs(b)<100?b.toFixed(1):Math.round(b))+" "+u[i]};
 let info,view={a:0,b:0},t0=0,ov=null,incidents=[],playing=null,picked="",asked=0,range=3600e3,seq=0,live=true,fresh=Date.now();
 
+// En un informe no está el motor: se busca como él, primero el nombre exacto y,
+// si no, un trozo; de varias averías iguales, la última.
+function find(target){
+  const bare=x=>x.toLowerCase().replace(/\.service$/,""),t=bare(target);
+  const score=n=>n===t||n.replace(/^(.+?)\..*$/,"$1")===t?2:t.length>2&&!/^\d+$/.test(t)&&n.includes(t)?1:0;
+  let best=null,top=0;for(const r of[...DATA.units,...DATA.incidents]){const k=Math.max(...r.names.map(n=>score(bare(n))));if(k&&k>=top){best=r;top=k}}
+  return best;
+}
 async function api(path,q){
   if(DATA){
     if(path==="at"){let m=DATA.at[0];for(const x of DATA.at)if(x.t<=q.t)m=x;return m}
     if(path==="events")return DATA.events.filter(x=>x.t>=q.t-6e4&&x.t<=q.t+3e4).slice(-300);
-    if(path==="why")return incidents.find(r=>r.symptom.name===q.target||String(r.symptom.pid)===q.target)||{others:[],context:[],notes:[L.pick]};
+    if(path==="why")return find(q.target)||{others:[],context:[],notes:[L.nohit.replace("{}",()=>q.target)]};
     return DATA[path];
   }
   const r=await fetch("/api/"+path+"?"+new URLSearchParams(q||{}),{headers:{"X-Token":TOKEN}});

@@ -13,7 +13,7 @@ use crate::tr;
 use crate::util::*;
 use crate::world::{listeners_at, Life, World};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Step { pub t: i64, pub text: String }
@@ -34,7 +34,13 @@ pub struct Finding {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct Symptom { pub t: i64, pub pid: u32, pub name: String, pub text: String, pub kind: &'static str }
+pub struct Symptom {
+    pub t: i64,
+    pub pid: u32,
+    pub name: String,
+    pub text: String,
+    pub kind: &'static str,
+}
 
 #[derive(Debug, Serialize)]
 pub struct Report {
@@ -44,6 +50,15 @@ pub struct Report {
     pub others: Vec<Finding>,
     pub context: Vec<String>,
     pub notes: Vec<String>,
+}
+
+/// Una avería dentro de un informe, con todo por lo que se la puede buscar: allí no
+/// está el motor para hacerlo.
+#[derive(Debug, Serialize)]
+pub struct Saved {
+    #[serde(flatten)]
+    pub report: Report,
+    pub names: Vec<String>,
 }
 
 pub struct Ctx<'a> { pub d: &'a Data, pub w: World }
@@ -1311,6 +1326,41 @@ impl<'a> Ctx<'a> {
         out.sort_by_key(|r| r.symptom.as_ref().map_or(0, |s| s.t));
         out
     }
+
+    /// Para un informe: las averías de la lista y, aparte, los servicios que fallaron
+    /// sin llegar a tener proceso, que solo salen si se pregunta por ellos.
+    pub fn saved(&self, from: i64, to: i64) -> (Vec<Saved>, Vec<Saved>) {
+        let mut list: Vec<Saved> = self.incidents(from, to).into_iter().map(|report| Saved { names: report.symptom.iter().map(|s| s.name.clone()).collect(), report }).collect();
+        // De quién es cada una. Las muertes de una misma racha son de la última que empezó antes.
+        let mut own: HashMap<(String, &str), Vec<(i64, usize)>> = HashMap::new();
+        for (i, s) in list.iter().enumerate() {
+            let Some(s) = s.report.symptom.as_ref().filter(|s| s.kind == "exit") else { continue };
+            if let Some(l) = self.w.lives.iter().find(|l| l.p.pid == s.pid && l.end == Some(s.t)) {
+                own.entry((label(&l.p), &l.p.unit)).or_default().push((s.t, i));
+            }
+        }
+        for l in self.w.lives.iter().filter(|l| l.failed() && l.end.is_some_and(|e| e <= to)) {
+            let Some(v) = own.get(&(label(&l.p), l.p.unit.as_str())) else { continue };
+            let Some((_, i)) = v.iter().rev().find(|(t, _)| *t <= l.end.unwrap()) else { continue };
+            let first = l.p.cmd.split(' ').next().unwrap_or("");
+            let mut names = vec![l.p.pid.to_string(), l.p.comm.clone(), l.p.unit.trim_start_matches("docker:").to_string()];
+            if !is_interp(first) {
+                names.push(base(first).trim_end_matches(':').to_string());
+            }
+            for n in names {
+                if !n.is_empty() && !list[*i].names.contains(&n) {
+                    list[*i].names.push(n);
+                }
+            }
+        }
+        let seen: HashSet<&str> = own.keys().map(|k| k.1).collect();
+        let units: BTreeSet<&str> = self.events(from, to).iter().filter_map(|e| match &e.k {
+            Kind::Unit { unit, state, .. } if matches!(state.as_str(), "failed" | "start_failed") && !seen.contains(unit.as_str()) => Some(unit.as_str()),
+            _ => None,
+        }).collect();
+        let units = units.into_iter().filter_map(|u| Some(Saved { report: self.unit_failure(u, from, to, to)?, names: vec![u.to_string()] })).collect();
+        (list, units)
+    }
 }
 
 fn oom_target(e: &Event) -> u32 {
@@ -1462,6 +1512,30 @@ mod tests {
             assert!(Ctx::new(&d).incidents(0, 70_000).is_empty(), "{cli}");
             assert!(Ctx::new(&d).why(Some("web"), None, 0, 70_000).best.is_none(), "{cli}");
         }
+    }
+
+    /// En un informe se encuentra lo mismo que preguntando al motor.
+    #[test]
+    fn nombres_en_un_informe() {
+        let mut v = in_unit(vec![ex(1000, 10, 1, "/usr/sbin/nginx -g x"), ex(2000, 20, 1, "/usr/bin/python3 /opt/caja.py")], "docker:web");
+        if let Kind::Exec { p } = &mut v[1].k { p.unit = "cobros.service".into(); }
+        // Un servicio que reintenta: una avería, tres PID.
+        v.push(exit(5000, 20, 1, 0));
+        for (t, pid) in [(6000, 21), (8000, 22)] {
+            v.extend(in_unit(vec![ex(t, pid, 1, "/usr/bin/python3 /opt/caja.py")], "cobros.service"));
+            v.push(exit(t + 500, pid, 1, 0));
+        }
+        v.push(exit(9000, 10, 1, 0));
+        v.push(Event { t: 9500, pid: 0, k: Kind::Unit { unit: "roto.service".into(), state: "start_failed".into(), detail: "resources".into() } });
+        v.push(Event { t: 9600, pid: 0, k: Kind::Unit { unit: "cobros.service".into(), state: "failed".into(), detail: "exit-code".into() } });
+        let d = Data { events: v, ..Default::default() };
+        let (list, units) = Ctx::new(&d).saved(0, 10_000);
+        let names = |i: usize| list[i].names.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(list.len(), 2, "{list:?}");
+        assert_eq!(names(0), ["caja.py", "20", "python3", "cobros.service", "21", "22"]);
+        assert_eq!(names(1), ["web", "10", "nginx"]);
+        assert_eq!(units.iter().map(|u| u.names[0].as_str()).collect::<Vec<_>>(), ["roto.service"], "cobros ya está en la lista");
+        assert!(units[0].report.symptom.is_some());
     }
 
     #[test]
