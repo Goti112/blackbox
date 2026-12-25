@@ -103,7 +103,7 @@ const clock=t=>{const d=new Date(t);return p2(d.getHours())+":"+p2(d.getMinutes(
 const day=t=>{const d=new Date(t);return d.getFullYear()+"-"+p2(d.getMonth()+1)+"-"+p2(d.getDate())};
 const when=(t,ref)=>(day(t)===day(ref)?"":day(t)+" ")+clock(t);
 const bytes=b=>{const u=["B","KB","MB","GB","TB"];let i=0;b=b||0;while(Math.abs(b)>=1024&&i<4){b/=1024;i++}return(i&&Math.abs(b)<100?b.toFixed(1):Math.round(b))+" "+u[i]};
-let info,view={a:0,b:0},t0=0,ov=null,incidents=[],playing=null,range=3600e3,seq=0,live=true,fresh=Date.now();
+let info,view={a:0,b:0},t0=0,ov=null,incidents=[],playing=null,picked="",range=3600e3,seq=0,live=true,fresh=Date.now();
 
 async function api(path,q){
   if(DATA){
@@ -196,7 +196,10 @@ async function state(){
   for(const x of ev){const d=el("div","ev");d.append(el("time","",clock(x.t)),el("span","",x.k),el("p","",x.text));e.append(d);if(x.t<=t0+500)near=d}
   if(near){near.classList.add("now");e.scrollTop=Math.max(0,near.offsetTop-e.offsetTop-150)}
 }
+const key=r=>r&&r.symptom?r.symptom.t+" "+r.symptom.pid:"";
+function mark(){for(const e of $("inc").querySelectorAll(".inc"))e.dataset.key===picked?e.setAttribute("aria-current","true"):e.removeAttribute("aria-current")}
 function showWhy(r){
+  picked=key(r);mark();
   const w=$("why");w.replaceChildren();$("h-why").replaceChildren(L.why);
   if(!r||!r.symptom){w.append(el("div","empty",r&&r.notes[0]||L.pick));return}
   $("h-why").append(el("small","",r.symptom.text));
@@ -214,8 +217,9 @@ function showWhy(r){
 function listInc(){
   const b=$("inc");b.replaceChildren();$("h-inc").replaceChildren(L.inc,el("small","",incidents.length+" "+L.n));
   if(!incidents.length)b.append(el("div","empty",L.noinc));
-  for(const r of[...incidents].reverse()){const e=el("button","inc");e.append(el("time","",when(r.symptom.t,info.t1)),el("p","",r.symptom.text),el("p","c",(r.best?"→ "+r.best.title:"→ "+L.unk)));
-    e.onclick=()=>{b.querySelectorAll("[aria-current]").forEach(x=>x.removeAttribute("aria-current"));e.setAttribute("aria-current","true");showWhy(r);seek(r.symptom.t,true)};b.append(e)}
+  for(const r of[...incidents].reverse()){const e=el("button","inc");e.dataset.key=key(r);e.append(el("time","",when(r.symptom.t,info.t1)),el("p","",r.symptom.text),el("p","c",(r.best?"→ "+r.best.title:"→ "+L.unk)));
+    e.onclick=()=>{showWhy(r);seek(r.symptom.t,true)};b.append(e)}
+  mark();
 }
 let lseq=0;
 const load=guard(async()=>{
