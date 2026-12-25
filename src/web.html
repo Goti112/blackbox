@@ -90,8 +90,8 @@ td code{font:12px var(--mono);color:var(--ink2);overflow-wrap:anywhere}
 <script nonce="__NONCE__">
 "use strict";
 const DATA=/*__DATA__*/null;
-const ES={ask:"Servicio, programa o PID",go:"¿Por qué falló?",hint:"Arrastra para rebobinar · Mayús + arrastrar para ampliar · flechas para afinar",inc:"Averías",why:"Qué pasó",ev:"Alrededor de ese instante",st:"La máquina en ese instante",noinc:"Ninguna avería en este periodo.",pick:"Elige una avería de la lista o escribe qué falló.",unk:"Causa desconocida",high:"✓ confianza alta",medium:"~ confianza media",low:"? solo una hipótesis",none:"? sin causa clara",also:"También es posible:",then:"En ese momento: ",proc:"Proceso",user:"Usuario",mem:"Memoria",total:"procesos en total",cpu:"CPU",memory:"Memoria",disk:"Disco más lleno",write:"Escritura en disco",net:"Red",chg:"Cambios",all:"Todo",norec:"No se grababa en ese momento.",play:"Reproducir",pause:"Pausa",back:"Periodo anterior",fwd:"Periodo siguiente",noev:"Nada destacable en ese minuto.",ports:"Puertos en escucha: ",fail:"No se pudo consultar: ",n:"averías",changes:"cambios de archivos",snap:"informe guardado"};
-const EN={ask:"Service, program or PID",go:"Why did it fail?",hint:"Drag to rewind · Shift + drag to zoom · arrow keys for fine steps",inc:"Failures",why:"What happened",ev:"Around that moment",st:"The machine at that moment",noinc:"No failures in this period.",pick:"Pick a failure from the list or type what failed.",unk:"Unknown cause",high:"✓ high confidence",medium:"~ medium confidence",low:"? just a hypothesis",none:"? no clear cause",also:"Also possible:",then:"At that moment: ",proc:"Process",user:"User",mem:"Memory",total:"processes in total",cpu:"CPU",memory:"Memory",disk:"Fullest disk",write:"Disk writes",net:"Network",chg:"Changes",all:"All",norec:"Nothing was being recorded then.",play:"Play",pause:"Pause",back:"Previous period",fwd:"Next period",noev:"Nothing notable in that minute.",ports:"Listening ports: ",fail:"Request failed: ",n:"failures",changes:"file changes",snap:"saved report"};
+const ES={ask:"Servicio, programa o PID",go:"¿Por qué falló?",hint:"Arrastra para rebobinar · Mayús + arrastrar para ampliar · flechas para afinar",inc:"Averías",why:"Qué pasó",ev:"Alrededor de ese instante",st:"La máquina en ese instante",noinc:"Ninguna avería en este periodo.",pick:"Elige una avería de la lista o escribe qué falló.",unk:"Causa desconocida",high:"✓ confianza alta",medium:"~ confianza media",low:"? solo una hipótesis",none:"? sin causa clara",also:"También es posible:",then:"En ese momento: ",proc:"Proceso",user:"Usuario",mem:"Memoria",total:"procesos en total",cpu:"CPU",memory:"Memoria",disk:"Disco más lleno",write:"Escritura en disco",net:"Red",chg:"Cambios",all:"Todo",norec:"No se grababa en ese momento.",play:"Reproducir",pause:"Pausa",back:"Periodo anterior",fwd:"Periodo siguiente",noev:"Nada destacable en ese minuto.",ports:"Puertos en escucha: ",fail:"No se pudo consultar: ",n:"averías",changes:"cambios de archivos",snap:"informe guardado",max:"máx",nohit:"«{}» no está en la lista de averías de este informe."};
+const EN={ask:"Service, program or PID",go:"Why did it fail?",hint:"Drag to rewind · Shift + drag to zoom · arrow keys for fine steps",inc:"Failures",why:"What happened",ev:"Around that moment",st:"The machine at that moment",noinc:"No failures in this period.",pick:"Pick a failure from the list or type what failed.",unk:"Unknown cause",high:"✓ high confidence",medium:"~ medium confidence",low:"? just a hypothesis",none:"? no clear cause",also:"Also possible:",then:"At that moment: ",proc:"Process",user:"User",mem:"Memory",total:"processes in total",cpu:"CPU",memory:"Memory",disk:"Fullest disk",write:"Disk writes",net:"Network",chg:"Changes",all:"All",norec:"Nothing was being recorded then.",play:"Play",pause:"Pause",back:"Previous period",fwd:"Next period",noev:"Nothing notable in that minute.",ports:"Listening ports: ",fail:"Request failed: ",n:"failures",changes:"file changes",snap:"saved report",max:"max",nohit:"“{}” is not in the list of failures of this report."};
 let L=ES;
 const $=i=>document.getElementById(i);
 const el=(t,c,x)=>{const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e};
@@ -103,13 +103,21 @@ const clock=t=>{const d=new Date(t);return p2(d.getHours())+":"+p2(d.getMinutes(
 const day=t=>{const d=new Date(t);return d.getFullYear()+"-"+p2(d.getMonth()+1)+"-"+p2(d.getDate())};
 const when=(t,ref)=>(day(t)===day(ref)?"":day(t)+" ")+clock(t);
 const bytes=b=>{const u=["B","KB","MB","GB","TB"];let i=0;b=b||0;while(Math.abs(b)>=1024&&i<4){b/=1024;i++}return(i&&Math.abs(b)<100?b.toFixed(1):Math.round(b))+" "+u[i]};
-let info,view={a:0,b:0},t0=0,ov=null,incidents=[],playing=null,range=3600e3,seq=0,live=true,fresh=Date.now();
+let info,view={a:0,b:0},t0=0,ov=null,incidents=[],playing=null,picked="",asked=0,range=3600e3,seq=0,live=true,fresh=Date.now();
 
+// En un informe no está el motor: se busca como él, primero el nombre exacto y,
+// si no, un trozo; de varias averías iguales, la última.
+function find(target){
+  const bare=x=>x.toLowerCase().replace(/\.service$/,""),t=bare(target);
+  const score=n=>n===t||n.replace(/^(.+?)\..*$/,"$1")===t?2:t.length>2&&!/^\d+$/.test(t)&&n.includes(t)?1:0;
+  let best=null,top=0;for(const r of[...DATA.units,...DATA.incidents]){const k=Math.max(...r.names.map(n=>score(bare(n))));if(k&&k>=top){best=r;top=k}}
+  return best;
+}
 async function api(path,q){
   if(DATA){
     if(path==="at"){let m=DATA.at[0];for(const x of DATA.at)if(x.t<=q.t)m=x;return m}
     if(path==="events")return DATA.events.filter(x=>x.t>=q.t-6e4&&x.t<=q.t+3e4).slice(-300);
-    if(path==="why")return incidents.find(r=>r.symptom.name===q.target||String(r.symptom.pid)===q.target)||{others:[],context:[],notes:[L.pick]};
+    if(path==="why")return find(q.target)||{others:[],context:[],notes:[L.nohit.replace("{}",()=>q.target)]};
     return DATA[path];
   }
   const r=await fetch("/api/"+path+"?"+new URLSearchParams(q||{}),{headers:{"X-Token":TOKEN}});
@@ -123,6 +131,7 @@ const H=54,GAP=10,TOP=46;let W=800,PADL=14,PADR=14;
 const X=t=>PADL+(t-view.a)/(view.b-view.a)*(W-PADL-PADR);
 const T=x=>view.a+(x-PADL)/(W-PADL-PADR)*(view.b-view.a);
 function draw(){
+  if(view.b<=view.a)return; // aún no hay datos
   const box=$("tl");W=box.clientWidth||800;
   const h=TOP+LANES.length*(H+GAP)+22;
   const s=sv("svg",{viewBox:`0 0 ${W} ${h}`,height:h,role:"slider",tabindex:0,"aria-label":L.hint,"aria-valuemin":view.a,"aria-valuemax":view.b,"aria-valuenow":t0,"aria-valuetext":day(t0)+" "+clock(t0)});
@@ -145,7 +154,7 @@ function draw(){
     v.forEach((x,j)=>x==null?flush():run.push([px(j),y1-Math.min(1,x/max)*(H-14)]));flush();
     s.append(sv("line",{x1:PADL,x2:W-PADR,y1:y1,y2:y1,stroke:"var(--line)"}),sv("path",{d:f,fill:"var(--fill)"}),sv("path",{d,fill:"none",stroke:"var(--series)","stroke-width":1.5,"stroke-linejoin":"round"}));
     const peak=v.some(x=>x!=null)?fmt(Math.max(...v.filter(x=>x!=null))):"–";
-    const lb=sv("text",{x:PADL,y:y1-H+11,"font-size":12,fill:"var(--ink2)",stroke:"var(--surface)","stroke-width":4,"paint-order":"stroke"},`${L[name]} · máx ${peak}`);
+    const lb=sv("text",{x:PADL,y:y1-H+11,"font-size":12,fill:"var(--ink2)",stroke:"var(--surface)","stroke-width":4,"paint-order":"stroke"},`${L[name]} · ${L.max} ${peak}`);
     labels.push(lb);
   });
   if(ov)for(const c of ov.changes){const x=X(c);if(x>=PADL&&x<=W-PADR)s.append(sv("path",{d:`M${x},22l4,5l-4,5l-4,-5Z`,fill:"var(--ink2)"}))}
@@ -172,8 +181,8 @@ function tip(ev){
 const clamp=t=>Math.min(info.t1,Math.max(info.t0,t));
 let deb;
 function seek(t,now){t0=clamp(t);live=false;
-  if(t0<view.a||t0>view.b){const w=view.b-view.a;view.a=t0-w/2;view.b=t0+w/2;load()}
-  draw();clearTimeout(deb);deb=setTimeout(guard(state),now?0:120)}
+  let wait;if(t0<view.a||t0>view.b){const w=view.b-view.a;view.a=t0-w/2;view.b=t0+w/2;wait=load()}
+  draw();clearTimeout(deb);deb=setTimeout(guard(state),now?0:120);return wait}
 
 async function state(){
   const my=++seq,[s,ev]=await Promise.all([api("at",{t:Math.round(t0)}),api("events",{t:Math.round(t0)})]);
@@ -195,7 +204,14 @@ async function state(){
   for(const x of ev){const d=el("div","ev");d.append(el("time","",clock(x.t)),el("span","",x.k),el("p","",x.text));e.append(d);if(x.t<=t0+500)near=d}
   if(near){near.classList.add("now");e.scrollTop=Math.max(0,near.offsetTop-e.offsetTop-150)}
 }
+const key=r=>r&&r.symptom?r.symptom.t+" "+r.symptom.pid:"";
+function mark(){for(const e of $("inc").querySelectorAll(".inc"))e.dataset.key===picked?e.setAttribute("aria-current","true"):e.removeAttribute("aria-current")}
+// Con la página en una columna, la respuesta queda debajo de la lista.
+function reveal(){const p=$("h-why").parentNode,y=p.getBoundingClientRect().top;
+  if(y<0||y>innerHeight*.75){if(document.activeElement===$("target"))$("target").blur();p.scrollIntoView()}}
+// Cada respuesta que se enseña deja atrás las que aún estén de camino.
 function showWhy(r){
+  asked++;picked=key(r);mark();
   const w=$("why");w.replaceChildren();$("h-why").replaceChildren(L.why);
   if(!r||!r.symptom){w.append(el("div","empty",r&&r.notes[0]||L.pick));return}
   $("h-why").append(el("small","",r.symptom.text));
@@ -213,8 +229,9 @@ function showWhy(r){
 function listInc(){
   const b=$("inc");b.replaceChildren();$("h-inc").replaceChildren(L.inc,el("small","",incidents.length+" "+L.n));
   if(!incidents.length)b.append(el("div","empty",L.noinc));
-  for(const r of[...incidents].reverse()){const e=el("button","inc");e.append(el("time","",when(r.symptom.t,info.t1)),el("p","",r.symptom.text),el("p","c",(r.best?"→ "+r.best.title:"→ "+L.unk)));
-    e.onclick=()=>{b.querySelectorAll("[aria-current]").forEach(x=>x.removeAttribute("aria-current"));e.setAttribute("aria-current","true");showWhy(r);seek(r.symptom.t,true)};b.append(e)}
+  for(const r of[...incidents].reverse()){const e=el("button","inc");e.dataset.key=key(r);e.append(el("time","",when(r.symptom.t,info.t1)),el("p","",r.symptom.text),el("p","c",(r.best?"→ "+r.best.title:"→ "+L.unk)));
+    e.onclick=()=>{showWhy(r);seek(r.symptom.t,true);reveal()};b.append(e)}
+  mark();
 }
 let lseq=0;
 const load=guard(async()=>{
@@ -240,7 +257,13 @@ $("play").onclick=()=>{if(playing)return stop();$("play").textContent="❚❚";$
   let last=0;playing=setInterval(()=>{const t=t0+(view.b-view.a)/400;if(t>=Math.min(view.b,info.t1)){stop();return}t0=t;draw();if(Date.now()-last>400){last=Date.now();guard(state)()}},100)};
 $("back").onclick=()=>shift(-1);$("fwd").onclick=()=>shift(1);
 function shift(d){const w=view.b-view.a;let b=Math.min(info.t1+w*.02,Math.max(info.t0+w*.5,view.b+d*w*.8));view={a:b-w,b};load()}
-$("ask").onsubmit=guard(async e=>{e.preventDefault();const v=$("target").value.trim();if(!v)return;const r=await api("why",{target:v,from:Math.round(view.a),to:Math.round(Math.min(view.b,info.t1))});showWhy(r);if(r.symptom)seek(r.symptom.t,true)});
+$("ask").onsubmit=guard(async e=>{e.preventDefault();const v=$("target").value.trim();if(!v)return;const my=++asked;let r;
+  try{r=await api("why",{target:v,from:Math.round(view.a),to:Math.round(Math.min(view.b,info.t1))})}catch(x){if(my===asked)throw x}
+  if(my!==asked)return;
+  showWhy(r);const shown=asked;
+  // La lista, que en el móvil va encima, puede crecer al cargar otro periodo.
+  if(r.symptom)await seek(r.symptom.t,true);
+  if(shown===asked)reveal()});
 addEventListener("resize",()=>draw());
 
 guard(async()=>{

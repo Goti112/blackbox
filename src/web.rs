@@ -241,15 +241,15 @@ pub fn report(dir: &Path, out: &Path, a: i64, b: i64) -> Result<(), String> {
     }
     (i["t0"], i["t1"]) = (a.into(), b.into());
     let d = store::load(dir, a - 86_400_000, b, &|_| true).map_err(|e| e.to_string())?;
-    let inc = Ctx::new(&d).incidents(a, b);
+    let (inc, units) = Ctx::new(&d).saved(a, b);
     // Fotos repartidas por el periodo, más las de cada avería.
     let mut ts: Vec<i64> = (0..=120).map(|k| a + (b - a) * k / 120).collect();
-    ts.extend(inc.iter().filter_map(|r| r.symptom.as_ref()).flat_map(|s| [s.t - 2000, s.t]));
+    ts.extend(inc.iter().chain(&units).filter_map(|r| r.report.symptom.as_ref()).flat_map(|s| [s.t - 2000, s.t]));
     ts.retain(|t| (a..=b).contains(t));
     ts.sort_unstable();
     ts.dedup();
     let data = json!({
-        "info": i, "overview": overview(&d, a, b, 600), "incidents": inc,
+        "info": i, "overview": overview(&d, a, b, 600), "incidents": inc, "units": units,
         "at": ts.iter().map(|t| crate::cli::state_at(&d, *t, 15)).collect::<Vec<_>>(),
         "events": rows(&d, a, b, 20_000),
     });
