@@ -173,8 +173,8 @@ function tip(ev){
 const clamp=t=>Math.min(info.t1,Math.max(info.t0,t));
 let deb;
 function seek(t,now){t0=clamp(t);live=false;
-  if(t0<view.a||t0>view.b){const w=view.b-view.a;view.a=t0-w/2;view.b=t0+w/2;load()}
-  draw();clearTimeout(deb);deb=setTimeout(guard(state),now?0:120)}
+  let wait;if(t0<view.a||t0>view.b){const w=view.b-view.a;view.a=t0-w/2;view.b=t0+w/2;wait=load()}
+  draw();clearTimeout(deb);deb=setTimeout(guard(state),now?0:120);return wait}
 
 async function state(){
   const my=++seq,[s,ev]=await Promise.all([api("at",{t:Math.round(t0)}),api("events",{t:Math.round(t0)})]);
@@ -198,6 +198,9 @@ async function state(){
 }
 const key=r=>r&&r.symptom?r.symptom.t+" "+r.symptom.pid:"";
 function mark(){for(const e of $("inc").querySelectorAll(".inc"))e.dataset.key===picked?e.setAttribute("aria-current","true"):e.removeAttribute("aria-current")}
+// Con la página en una columna, la respuesta queda debajo de la lista.
+function reveal(){const p=$("h-why").parentNode,y=p.getBoundingClientRect().top;
+  if(y<0||y>innerHeight*.75){if(document.activeElement===$("target"))$("target").blur();p.scrollIntoView()}}
 // Cada respuesta que se enseña deja atrás las que aún estén de camino.
 function showWhy(r){
   asked++;picked=key(r);mark();
@@ -219,7 +222,7 @@ function listInc(){
   const b=$("inc");b.replaceChildren();$("h-inc").replaceChildren(L.inc,el("small","",incidents.length+" "+L.n));
   if(!incidents.length)b.append(el("div","empty",L.noinc));
   for(const r of[...incidents].reverse()){const e=el("button","inc");e.dataset.key=key(r);e.append(el("time","",when(r.symptom.t,info.t1)),el("p","",r.symptom.text),el("p","c",(r.best?"→ "+r.best.title:"→ "+L.unk)));
-    e.onclick=()=>{showWhy(r);seek(r.symptom.t,true)};b.append(e)}
+    e.onclick=()=>{showWhy(r);seek(r.symptom.t,true);reveal()};b.append(e)}
   mark();
 }
 let lseq=0;
@@ -249,7 +252,10 @@ function shift(d){const w=view.b-view.a;let b=Math.min(info.t1+w*.02,Math.max(in
 $("ask").onsubmit=guard(async e=>{e.preventDefault();const v=$("target").value.trim();if(!v)return;const my=++asked;let r;
   try{r=await api("why",{target:v,from:Math.round(view.a),to:Math.round(Math.min(view.b,info.t1))})}catch(x){if(my===asked)throw x}
   if(my!==asked)return;
-  showWhy(r);if(r.symptom)seek(r.symptom.t,true)});
+  showWhy(r);const shown=asked;
+  // La lista, que en el móvil va encima, puede crecer al cargar otro periodo.
+  if(r.symptom)await seek(r.symptom.t,true);
+  if(shown===asked)reveal()});
 addEventListener("resize",()=>draw());
 
 guard(async()=>{
