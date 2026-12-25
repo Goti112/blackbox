@@ -123,6 +123,7 @@ const H=54,GAP=10,TOP=46;let W=800,PADL=14,PADR=14;
 const X=t=>PADL+(t-view.a)/(view.b-view.a)*(W-PADL-PADR);
 const T=x=>view.a+(x-PADL)/(W-PADL-PADR)*(view.b-view.a);
 function draw(){
+  if(view.b<=view.a)return; // aún no hay datos
   const box=$("tl");W=box.clientWidth||800;
   const h=TOP+LANES.length*(H+GAP)+22;
   const s=sv("svg",{viewBox:`0 0 ${W} ${h}`,height:h,role:"slider",tabindex:0,"aria-label":L.hint,"aria-valuemin":view.a,"aria-valuemax":view.b,"aria-valuenow":t0,"aria-valuetext":day(t0)+" "+clock(t0)});
